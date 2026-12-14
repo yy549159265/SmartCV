@@ -23,12 +23,12 @@ export interface TokenUsage {
   calls: number
 }
 
-export type TechLevel = '精通' | '熟练' | '掌握'
+export type TechLevel = '精通' | '熟练' | '了解'
 export type Coord = [number, number, number, number]
 export type AnchorKind = 'tech' | 'result' | 'architecture' | 'metric' | 'contribution'
 export type UseMode = 'dialog' | 'checklist'
-/** 出题场景；checklist 只用于兼容升级前的旧题包。 */
-export type Scene = 'project' | 'comprehensive' | 'scenario' | 'checklist'
+/** 面试场景；custom 是用户自拟问题的自由问答，checklist 只用于兼容升级前的旧题包。 */
+export type Scene = 'project' | 'comprehensive' | 'scenario' | 'custom' | 'checklist'
 export type PackScene = 'project' | 'comprehensive' | 'scenario'
 /** 追问强度；deep 表示追问更直接、更关注依据与个人贡献。 */
 export type FollowDepth = 'normal' | 'deep'
@@ -63,6 +63,7 @@ export type InterviewAction =
   | 'teach'
   | 'teach_message'
   | 'return'
+  | 'new_question'
   | 'end'
 
 export interface TechStackItem {
@@ -270,11 +271,14 @@ export interface FollowUpAddResponse {
 export interface ThreadPayload {
   profile: ResumeProfile
   anchors: Anchor[]
-  cards: QuestionCard[]
+  /** 普通出题的问题卡；传了 customQuestion 时不需要。 */
+  cards?: QuestionCard[]
   scene: Scene
   followDepth: FollowDepth | null
   focus: PackFocus
   useMode: UseMode
+  /** 自由问答：用户自拟的面试题；后端据此生成一道单题卡并直接建场。 */
+  customQuestion?: string
 }
 
 export interface ThreadResponse {
@@ -316,6 +320,8 @@ export interface ServerState {
   currentCardId: string
   currentQuestion: string
   currentLevel: FollowLevel | null
+  /** 当前问题是否为动态追问；旧线程没有该字段。 */
+  currentIsDynamic?: boolean
   index: number
   total: number
   dynamicCount: number
@@ -371,6 +377,26 @@ export interface ContentEditResult {
   usage?: TokenUsage
 }
 
+/** 「AI 优化题目」的一个备选问法。 */
+export interface QuestionSuggestion {
+  /** 切入角度，一句话，如「换到线上表现」。 */
+  angle: string
+  question: string
+}
+
+export interface QuestionSuggestionSet {
+  questions: QuestionSuggestion[]
+  summary: string
+  usage?: TokenUsage
+}
+
+export interface QuestionOptimizePayload {
+  provider: ProviderSettings
+  question: string
+  /** 有画像时选项会贴合简历里的项目与技术栈。 */
+  profile?: ResumeProfile
+}
+
 /** 目前用于画像锚点；其它位置复用同一函数，换 `scene` 即可。 */
 export async function editContent(
   payload: ContentEditPayload,
@@ -399,6 +425,18 @@ export async function analyzeProfile(
     body: JSON.stringify({ resume, provider }),
   })
   return unwrap<ProfileResponse>(res, '简历分析失败')
+}
+
+/** 把自拟题改写成四个备选问法；只做选题辅助，不建线程。 */
+export async function optimizeCustomQuestion(
+  payload: QuestionOptimizePayload,
+): Promise<QuestionSuggestionSet> {
+  const res = await apiFetch('/api/interview/custom/optimize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  return unwrap<QuestionSuggestionSet>(res, '题目优化失败')
 }
 
 export async function generatePack(payload: PackPayload): Promise<PackResponse> {
@@ -488,6 +526,8 @@ export async function streamInterview(
     action: InterviewAction
     answer?: string
     message?: string
+    /** 自由问答换题：新问题；action=new_question 时必填。 */
+    question?: string
     provider: ProviderSettings
   },
   handlers: InterviewHandlers = {},

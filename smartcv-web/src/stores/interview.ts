@@ -22,6 +22,7 @@ import {
   generateReferenceAnswer,
   generateSampleAnswer as requestSampleAnswer,
   getInterviewState,
+  optimizeCustomQuestion as requestOptimizeQuestion,
   streamInterview,
   type AnswerRecord,
   type Anchor,
@@ -32,6 +33,8 @@ import {
   type InterviewQuestion,
   type InterviewSummary,
   type PackScene,
+  type QuestionCard,
+  type QuestionSuggestion,
   type ResumeProfile,
   type Scene,
   type ServerState,
@@ -69,9 +72,44 @@ export type StorePhase =
   | 'teaching'
   | 'finished'
 
-interface Pointer {
+/**
+ * 题包面试与自由问答是两条互不覆盖的路线：
+ *
+ *   pack   项目 / 综合 / 排查面试，走题包与方式选择
+ *   custom 自由问答，自拟题目直接进对话
+ *
+ * 每条路线各存一个指针槽（题包 + 线程 + 方式），切换路线只换槽，不清空对方。
+ */
+export type InterviewRoute = 'pack' | 'custom'
+
+export interface RouteSlot {
   threadId: string
   packId: string
+  useMode?: UseMode
+  scene?: Scene
+  updatedAt: number
+}
+
+export type RouteSlots = Record<InterviewRoute, RouteSlot | null>
+
+/** 第 2 步「继续上次」用的摘要；由当前槽里的题包与历史会话推出来。 */
+export interface RouteHint {
+  scene: Scene
+  /** 最近一张卡的主问题，便于区分练过哪道题。 */
+  question: string
+  /** 服务端线程仍在进行；否则只是题包已生成。 */
+  active: boolean
+  updatedAt: number
+}
+
+export type RouteHints = Record<InterviewRoute, RouteHint | null>
+
+interface Pointer {
+  active?: InterviewRoute
+  slots?: Partial<Record<InterviewRoute, RouteSlot>>
+  /** 升级前的扁平指针；只读兼容，下次写入时迁到 slots。 */
+  threadId?: string
+  packId?: string
   useMode?: UseMode
   scene?: Scene
 }
@@ -88,6 +126,53 @@ function readPointer(): Partial<Pointer> {
 
 function writePointer(pointer: Pointer): void {
   localStorage.setItem(POINTER_KEY, JSON.stringify(pointer))
+}
+
+function legacySlot(pointer: Partial<Pointer>): RouteSlot | null {
+  if (!pointer.packId) return null
+  return {
+    threadId: pointer.threadId ?? '',
+    packId: pointer.packId,
+    useMode: pointer.useMode,
+    scene: pointer.scene,
+    updatedAt: 0,
+  }
+}
+
+function normalizeSlots(pointer: Partial<Pointer>): RouteSlots {
+  const slots = pointer.slots
+  if (slots) return { pack: slots.pack ?? null, custom: slots.custom ?? null }
+  const legacy = legacySlot(pointer)
+  if (!legacy) return { pack: null, custom: null }
+  const route: InterviewRoute = legacy.scene === 'custom' ? 'custom' : 'pack'
+  return route === 'custom'
+    ? { pack: null, custom: legacy }
+    : { pack: legacy, custom: null }
+}
+
+/** 自由问答与题包面试共用题卡结构；自拟题没有追问链与证据。 */
+function customCard(id: string, question: string): QuestionCard {
+  return {
+    id,
+    projectId: '',
+    anchorId: '',
+    dimension: 'implementation',
+    priority: 'high',
+    mainQuestion: question,
+    followUps: [],
+    evidenceQuote: '',
+    intent: '候选人自拟的面试题；结合简历画像核对回答中的事实、细节与取舍',
+    referenceAnswer: {
+      thinking: '',
+      answer: '',
+      keyPoints: [],
+      missingInfo: [],
+      assumptions: [],
+    },
+    leakSignals: [],
+    coverage: [],
+    dynamicQuestions: [],
+  }
 }
 
 /** IndexedDB 不能直接结构化克隆 Vue 的响应式代理。 */
@@ -246,6 +331,14 @@ export const useInterviewStore = defineStore('interview', {
     serverState: null as ServerState | null,
     summary: null as InterviewSummary | null,
     history: [] as SessionRecord[],
+    /** 当前正在看的路线；切换只换槽，不收尾另一条路线的线程。 */
+    route: 'pack' as InterviewRoute,
+    routeSlots: { pack: null, custom: null } as RouteSlots,
+    routeHints: { pack: null, custom: null } as RouteHints,
+    /** 第 2 步「AI 优化题目」进行中。 */
+    optimizingQuestion: false,
+    /** 最近一次自拟题改写出的四个备选问法；换场景或开始新题时清空。 */
+    questionOptions: [] as QuestionSuggestion[],
   }),
 
   getters: {
@@ -258,8 +351,19 @@ export const useInterviewStore = defineStore('interview', {
           state.profileRecord &&
           state.packRecord.profileRevision !== state.profileRecord.revision,
       ),
-    activeSession: (state) =>
-      state.history.find((item) => item.status === 'active') ?? null,
+    activeSessions: (state) =>
+      state.history.filter((item) => item.status === 'active'),
+    /** 当前路线进行中的那一场；两条路线可以同时各自有一场。 */
+    activeSession: (state) => {
+      const sessions = state.history.filter((item) => item.status === 'active')
+      const slot = state.routeSlots[state.route]
+      if (slot?.threadId) {
+        const matched = sessions.find((item) => item.threadId === slot.threadId)
+        if (matched) return matched
+      }
+      const custom = state.route === 'custom'
+      return sessions.find((item) => (item.scene === 'custom') === custom) ?? null
+    },
     finishedSessions: (state) =>
       state.history.filter((item) => item.status === 'finished').slice(0, 5),
     activeHistoryId: (state) =>
@@ -302,17 +406,28 @@ export const useInterviewStore = defineStore('interview', {
       this.history = await listSessions().catch(() => [])
 
       const pointer = readPointer()
-      if (pointer.packId) {
-        this.packRecord = await getPack(pointer.packId).catch(() => null)
-        if (this.packRecord && !this.packRecord.useMode) this.packRecord.useMode = 'dialog'
-      }
+      this.routeSlots = normalizeSlots(pointer)
+      this.route = pointer.active === 'custom' ? 'custom' : 'pack'
+      await this.restoreRoute(this.route)
+      await this.refreshRouteHints()
+      this.ready = true
+    },
+
+    /** 把某条路线的题包与线程恢复到运行时；另一条路线原样留在槽里。 */
+    async restoreRoute(route: InterviewRoute): Promise<void> {
+      const slot = this.routeSlots[route]
+      if (!slot?.packId) return
+      this.packRecord = await getPack(slot.packId).catch(() => null)
+      if (!this.packRecord) return
+      if (!this.packRecord.useMode) this.packRecord.useMode = 'dialog'
       const wantsChecklist =
-        pointer.useMode === 'checklist' || this.packRecord?.useMode === 'checklist'
-      if (!wantsChecklist && pointer.threadId && pointer.packId) {
-        this.session = await getSession(pointer.threadId).catch(() => null)
-        const state = await getInterviewState(pointer.threadId).catch(() => null)
+        slot.useMode === 'checklist' || this.packRecord.useMode === 'checklist'
+      const threadId = slot.threadId
+      if (!wantsChecklist && threadId) {
+        this.session = await getSession(threadId).catch(() => null)
+        const state = await getInterviewState(threadId).catch(() => null)
         if (state) {
-          this.threadId = pointer.threadId
+          this.threadId = threadId
           this.applyState(state)
           if (this.session?.summary) this.summary = this.session.summary
           if (state.phase === 'finished' && !this.summary) {
@@ -339,7 +454,7 @@ export const useInterviewStore = defineStore('interview', {
         } else if (this.session?.status === 'active') {
           this.expired = true
         } else if (this.session?.status === 'finished') {
-          this.threadId = pointer.threadId
+          this.threadId = threadId
           this.phase = 'finished'
           this.expired = true
           this.summary =
@@ -353,14 +468,92 @@ export const useInterviewStore = defineStore('interview', {
       } else if (this.packRecord) {
         this.phase = 'packReady'
         if (this.packRecord.useMode === 'checklist') {
+          const packId = this.packRecord.id
           const match = this.history.find(
-            (item) =>
-              item.useMode === 'checklist' && item.packId === this.packRecord?.id,
+            (item) => item.useMode === 'checklist' && item.packId === packId,
           )
           this.checklistSessionId = match?.threadId ?? ''
         }
       }
-      this.ready = true
+    },
+
+    /** 重新计算第 2 步「继续上次」能恢复什么；题包被清理时对应入口消失。 */
+    async refreshRouteHints(): Promise<void> {
+      const hints: RouteHints = { pack: null, custom: null }
+      for (const route of ['pack', 'custom'] as const) {
+        const slot = this.routeSlots[route]
+        if (!slot?.packId) continue
+        const pack = await getPack(slot.packId).catch(() => null)
+        if (!pack) continue
+        const session = slot.threadId
+          ? this.history.find((item) => item.threadId === slot.threadId) ?? null
+          : null
+        hints[route] = {
+          scene: pack.scene,
+          question: pack.cards[pack.cards.length - 1]?.mainQuestion ?? '',
+          active: session?.status === 'active',
+          updatedAt: slot.updatedAt,
+        }
+      }
+      this.routeHints = hints
+    },
+
+    /**
+     * 切换路线：先清运行时，再从目标槽恢复。另一条路线的进行中线程不收尾，
+     * 切回去还能接着答；这是两条路线互不覆盖的关键。
+     */
+    async switchRoute(route: InterviewRoute): Promise<void> {
+      if (this.route === route) return
+      if (this.streaming || this.creatingThread) return
+      this.resetRuntime()
+      this.route = route
+      this.savePointer()
+      await this.restoreRoute(route)
+      await this.refreshRouteHints()
+    },
+
+    resetRuntime(): void {
+      this.packRecord = null
+      this.session = null
+      this.threadId = ''
+      this.serverState = null
+      this.question = null
+      this.evaluation = null
+      this.evaluationPending = false
+      this.samplePending = false
+      this.teachingTurns = []
+      this.teachingStream = ''
+      this.summary = null
+      this.expired = false
+      this.checklistSessionId = ''
+      this.reviewSession = null
+      this.reviewPack = null
+      this.statusText = ''
+      this.error = ''
+      this.questionOptions = []
+      this.phase = this.profileRecord ? 'choosing' : 'idle'
+    },
+
+    /** 指针只存路线槽，大对象都在 IndexedDB。 */
+    savePointer(): void {
+      const slots: Partial<Record<InterviewRoute, RouteSlot>> = {}
+      for (const route of ['pack', 'custom'] as const) {
+        const slot = this.routeSlots[route]
+        if (slot) slots[route] = slot
+      }
+      writePointer({ active: this.route, slots })
+    },
+
+    /** 绑定路线对应的题包：标 pinned 并解除该路线旧包的绑定。 */
+    async pinPack(route: InterviewRoute, record: PackRecord): Promise<void> {
+      const previousId = this.routeSlots[route]?.packId ?? ''
+      record.pinned = true
+      await putPack(plain(record)).catch(() => undefined)
+      if (!previousId || previousId === record.id) return
+      const previous = await getPack(previousId).catch(() => null)
+      if (!previous?.pinned) return
+      previous.pinned = false
+      await putPack(plain(previous)).catch(() => undefined)
     },
 
     applyState(state: ServerState): void {
@@ -379,8 +572,12 @@ export const useInterviewStore = defineStore('interview', {
         return
       }
       const card = this.packRecord?.cards.find((item) => item.id === state.currentCardId)
+      // 动态追问只存在于服务端线程，不会写回本地题包；恢复时以状态字段为准。
       const dynamic =
-        card?.dynamicQuestions.some((item) => item.question === state.currentQuestion) ?? false
+        state.currentIsDynamic ??
+        (card?.dynamicQuestions.some(
+          (item) => item.question === state.currentQuestion,
+        ) ?? false)
       this.question = {
         cardId: state.currentCardId,
         text: state.currentQuestion,
@@ -432,12 +629,18 @@ export const useInterviewStore = defineStore('interview', {
         return
       }
       this.profileRecord = record
+      // 简历换了，两条路线的题包都不再对应当前画像；指针一起清掉。
+      this.route = 'pack'
+      this.routeSlots = { pack: null, custom: null }
+      this.routeHints = { pack: null, custom: null }
+      this.savePointer()
       this.packRecord = null
       this.reviewSession = null
       this.reviewPack = null
       this.checklistSessionId = ''
       this.summary = null
       this.question = null
+      this.questionOptions = []
       this.threadId = ''
       this.session = null
       this.expired = false
@@ -555,22 +758,28 @@ export const useInterviewStore = defineStore('interview', {
           createdAt: Date.now(),
           usage: result.usage,
         }
-        await putPack(plain(record))
+        // 出题属于题包路线：切回题包槽，自由问答的槽与线程原样保留。
+        this.route = 'pack'
+        await this.pinPack('pack', record)
         this.packRecord = record
         this.summary = null
         this.evaluation = null
         this.teachingTurns = []
         this.teachingStream = ''
+        this.questionOptions = []
         // 新一轮出题只准备题包；旧会话留在历史里，真正开始面试时再收尾。
         this.threadId = ''
         this.session = null
         this.phase = 'packReady'
-        writePointer({
+        this.routeSlots.pack = {
           threadId: '',
           packId: record.id,
           useMode: record.useMode,
           scene: options.scene,
-        })
+          updatedAt: Date.now(),
+        }
+        this.savePointer()
+        await this.refreshRouteHints()
         return true
       } catch (error) {
         this.error = error instanceof Error ? error.message : '问题包生成失败'
@@ -594,12 +803,14 @@ export const useInterviewStore = defineStore('interview', {
       this.reviewPack = null
       this.packRecord.useMode = mode
       await putPack(plain(this.packRecord)).catch(() => undefined)
-      writePointer({
+      this.routeSlots[this.route] = {
         threadId: this.threadId,
         packId: this.packRecord.id,
         useMode: mode,
         scene: this.packRecord.scene,
-      })
+        updatedAt: Date.now(),
+      }
+      this.savePointer()
     },
 
     /**
@@ -621,12 +832,14 @@ export const useInterviewStore = defineStore('interview', {
       this.reviewPack = null
       record.useMode = 'checklist'
       await putPack(plain(record)).catch(() => undefined)
-      writePointer({
+      this.routeSlots[this.route] = {
         threadId: this.threadId,
         packId: record.id,
         useMode: 'checklist',
         scene: record.scene,
-      })
+        updatedAt: Date.now(),
+      }
+      this.savePointer()
       await this.syncChecklistSession().catch(() => undefined)
       // 答案由用户点击「AI生成答案」触发生成，进入清单时不再自动补齐。
       return true
@@ -987,8 +1200,9 @@ export const useInterviewStore = defineStore('interview', {
     /** 选中对话面试后创建检查点；第 4 步只消费已选方式的题包。 */
     async startInterview(): Promise<boolean> {
       const provider = providerOrWarn()
-      if (!provider || !this.profileRecord || !this.packRecord) return false
-      if (!this.packRecord.cards.length) {
+      const record = this.packRecord
+      if (!provider || !this.profileRecord || !record) return false
+      if (!record.cards.length) {
         message.warning('没有可用题目，请重新生成')
         return false
       }
@@ -996,29 +1210,84 @@ export const useInterviewStore = defineStore('interview', {
         message.warning('简历画像已修改，请重新生成问题包')
         return false
       }
+      this.route = record.scene === 'custom' ? 'custom' : 'pack'
+      return this.launchThread(record, provider)
+    },
+
+    /**
+     * 自由问答：用户自己输入一道面试题，跳过题包直接开一场单题对话。
+     *
+     * 评估、讲解与示例回答沿用同一套服务端流程；本地也落一份单题包，
+     * 刷新后按 pointer 里的 threadId 恢复题目与进度。失败时恢复原来的题包。
+     */
+    async startCustom(question: string): Promise<boolean> {
+      const provider = providerOrWarn()
+      const profileRecord = this.profileRecord
+      const text = question.trim()
+      if (!provider || !profileRecord || !text) return false
       if (this.creatingThread || this.streaming) return false
+
+      const record: PackRecord = {
+        id: `pack_${Date.now().toString(36)}`,
+        cards: [customCard('c1', text)],
+        warnings: [],
+        useMode: 'dialog',
+        scene: 'custom',
+        followDepth: null,
+        focus: 'balanced',
+        projectIds: [],
+        resumeFingerprint: this.fingerprint,
+        profileRevision: profileRecord.revision,
+        seenCardIds: [],
+        checklistSeenCardIds: [],
+        createdAt: Date.now(),
+      }
+
+      const previous = this.packRecord
+      const previousRoute = this.route
+      this.route = 'custom'
+      this.packRecord = record
+      this.questionOptions = []
+      const ok = await this.launchThread(record, provider, text)
+      if (!ok) {
+        this.packRecord = previous
+        this.route = previousRoute
+      }
+      return ok
+    },
+
+    /** 题包面试与自由问答共用的建场收尾：创建检查点、拉首题、落本地会话与指针。 */
+    async launchThread(
+      record: PackRecord,
+      provider: ProviderSettings,
+      customQuestion = '',
+    ): Promise<boolean> {
+      if (this.creatingThread || this.streaming || !this.profileRecord) return false
 
       this.creatingThread = true
       this.error = ''
       this.expired = false
+      const route = this.route
       try {
-        await this.retireActiveSessions(provider)
+        // 只收尾同一路线上的旧线程；另一条路线正在进行的面试不受影响。
+        await this.retireActiveSessions(provider, route)
         const result = await createInterviewThread({
           profile: this.profileRecord.profile,
           anchors: this.profileRecord.anchors,
-          cards: this.packRecord.cards,
-          scene: this.packRecord.scene,
-          followDepth: this.packRecord.followDepth,
-          focus: this.packRecord.focus,
+          cards: customQuestion ? [] : record.cards,
+          scene: customQuestion ? 'custom' : record.scene,
+          followDepth: customQuestion ? null : record.followDepth,
+          focus: customQuestion ? 'balanced' : record.focus,
           useMode: 'dialog',
+          customQuestion: customQuestion || undefined,
         })
         // 线程建好但拿不到首题说明服务端入座失败，不能留下一个没有当前题的「进行中」会话。
         const state = await getInterviewState(result.threadId).catch(() => null)
         if (!state || !state.currentQuestion) {
           throw new Error('面试未能正常开始，请重新发起')
         }
-        this.packRecord.useMode = 'dialog'
-        const projectNames = this.packRecord.projectIds
+        record.useMode = 'dialog'
+        const projectNames = record.projectIds
           .map(
             (id) =>
               this.profileRecord?.profile.projects.find((project) => project.id === id)?.name ??
@@ -1027,10 +1296,10 @@ export const useInterviewStore = defineStore('interview', {
           .filter(Boolean)
         const session: SessionRecord = {
           threadId: result.threadId,
-          packId: this.packRecord.id,
+          packId: record.id,
           useMode: 'dialog',
-          scene: this.packRecord.scene,
-          focus: this.packRecord.focus,
+          scene: record.scene,
+          focus: record.focus,
           projectNames,
           startedAt: Date.now(),
           endedAt: 0,
@@ -1041,7 +1310,8 @@ export const useInterviewStore = defineStore('interview', {
           teaching: [],
         }
         await putSession(plain(session))
-        await putPack(plain(this.packRecord)).catch(() => undefined)
+        await this.pinPack(route, record)
+        this.packRecord = record
         this.session = session
         this.threadId = result.threadId
         this.checklistSessionId = ''
@@ -1051,14 +1321,17 @@ export const useInterviewStore = defineStore('interview', {
         this.evaluation = null
         this.teachingTurns = []
         this.teachingStream = ''
-        writePointer({
+        this.routeSlots[route] = {
           threadId: result.threadId,
-          packId: this.packRecord.id,
-          useMode: this.packRecord.useMode,
-          scene: this.packRecord.scene,
-        })
+          packId: record.id,
+          useMode: record.useMode,
+          scene: record.scene,
+          updatedAt: Date.now(),
+        }
+        this.savePointer()
         this.applyState(state)
         this.history = await listSessions().catch(() => this.history)
+        await this.refreshRouteHints()
         return true
       } catch (error) {
         this.error = error instanceof Error ? error.message : '面试创建失败'
@@ -1069,11 +1342,20 @@ export const useInterviewStore = defineStore('interview', {
       }
     },
 
-    /** 开新一场前收尾旧线程：发 end 让服务端生成正式复盘，再落到历史里。 */
-    async retireActiveSessions(provider: ProviderSettings): Promise<void> {
+    /**
+     * 开新一场前收尾同一路线上的旧线程：发 end 让服务端生成正式复盘，再落到历史里。
+     * 题包面试与自由问答各自最多一场进行中，互不影响。
+     */
+    async retireActiveSessions(
+      provider: ProviderSettings,
+      route: InterviewRoute,
+    ): Promise<void> {
       const sessions = await listSessions().catch(() => [] as SessionRecord[])
       for (const session of sessions) {
         if (session.status !== 'active') continue
+        const sessionRoute: InterviewRoute =
+          session.scene === 'custom' ? 'custom' : 'pack'
+        if (sessionRoute !== route) continue
         let summary: InterviewSummary | null = null
         let records = session.records
         let teaching = session.teaching ?? []
@@ -1115,7 +1397,7 @@ export const useInterviewStore = defineStore('interview', {
 
     async runAction(
       action: InterviewAction,
-      payload: { answer?: string; message?: string } = {},
+      payload: { answer?: string; message?: string; question?: string } = {},
     ): Promise<void> {
       if (this.streaming || !this.threadId) return
       const provider = providerOrWarn()
@@ -1134,6 +1416,15 @@ export const useInterviewStore = defineStore('interview', {
         // 回到上一题：收起上一轮评价，重新作答后再生成新的评价。
         this.evaluation = null
         this.evaluationPending = false
+      }
+      if (action === 'new_question') {
+        // 换题：旧评价与讲解都属于上一道题，先收起，等新题卡回来。
+        this.evaluation = null
+        this.evaluationPending = false
+        this.pendingQuestion = ''
+        this.pendingAnswer = ''
+        this.teachingTurns = []
+        this.teachingStream = ''
       }
       if (action === 'teach') {
         this.teachingTurns = []
@@ -1166,6 +1457,19 @@ export const useInterviewStore = defineStore('interview', {
               this.evaluationPending = false
               this.statusText = ''
               if (this.phase !== 'finished') this.phase = 'interviewing'
+              // 自由问答换题时服务端追加了新卡；本地题包同步补一张，
+              // 讲评、示例回答与复盘才能按 cardId 定位。
+              const record = this.packRecord
+              if (
+                record?.scene === 'custom' &&
+                !record.cards.some((card) => card.id === event.cardId)
+              ) {
+                record.cards = [
+                  ...record.cards,
+                  customCard(event.cardId, event.mainQuestion || event.text),
+                ]
+                void putPack(plain(record)).catch(() => undefined)
+              }
             },
             onEvaluation: (event) => {
               this.evaluation = event
@@ -1294,6 +1598,37 @@ export const useInterviewStore = defineStore('interview', {
       return this.runAction('return')
     },
 
+    /** 自由问答换题：服务端追加一张新卡并立刻回到作答，旧题记录保留。 */
+    changeQuestion(text: string): Promise<void> {
+      const question = text.trim()
+      if (!question) return Promise.resolve()
+      return this.runAction('new_question', { question })
+    },
+
+    /** 第 2 步「AI 优化题目」：把自拟题改写成四个备选问法。 */
+    async optimizeCustomQuestion(text: string): Promise<boolean> {
+      const provider = providerOrWarn()
+      const question = text.trim()
+      if (!provider || !question) return false
+      if (this.optimizingQuestion) return false
+
+      this.optimizingQuestion = true
+      try {
+        const result = await requestOptimizeQuestion({
+          provider,
+          question,
+          profile: this.profileRecord?.profile,
+        })
+        this.questionOptions = result.questions
+        return true
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : '题目优化失败')
+        return false
+      } finally {
+        this.optimizingQuestion = false
+      }
+    },
+
     endInterview(): Promise<void> {
       return this.runAction('end')
     },
@@ -1334,7 +1669,7 @@ export const useInterviewStore = defineStore('interview', {
       this.phase = this.profileRecord ? 'choosing' : 'idle'
     },
 
-    /** 上次线程已被清理：保留本地问题包，允许重新生成。 */
+    /** 上次线程已被清理：保留本地问题包与路线绑定，允许重新生成或重练。 */
     restart(): void {
       this.expired = false
       this.summary = null
@@ -1344,6 +1679,12 @@ export const useInterviewStore = defineStore('interview', {
       this.session = null
       this.reviewSession = null
       this.reviewPack = null
+      // 只摘掉当前路线的线程，题包仍可继续用；另一条路线不动。
+      const slot = this.routeSlots[this.route]
+      if (slot) {
+        this.routeSlots[this.route] = { ...slot, threadId: '', updatedAt: Date.now() }
+        this.savePointer()
+      }
       this.phase = this.profileRecord ? 'choosing' : 'idle'
     },
   },

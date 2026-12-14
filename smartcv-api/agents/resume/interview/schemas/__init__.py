@@ -34,6 +34,7 @@ from agents.resume.interview.schemas.interview import (
     TokenUsage,
 )
 from agents.resume.interview.schemas.question_card import (
+    CustomQuestionCard,
     DynamicQuestion,
     FollowUp,
     FollowUpAnswer,
@@ -49,6 +50,7 @@ from agents.resume.interview.schemas.requests import (
     FollowUpAnswersRequest,
     PackRequest,
     ProfileRequest,
+    QuestionOptimizeRequest,
     SampleAnswerHttpRequest,
     SampleAnswerRequest,
     StreamRequest,
@@ -66,6 +68,8 @@ from agents.resume.interview.schemas.responses import (
     ContentEditResult,
     FollowUpAddResult,
     FollowUpDraft,
+    QuestionSuggestion,
+    QuestionSuggestionSet,
     SampleAnswer,
 )
 
@@ -78,6 +82,7 @@ __all__ = [
     "ContentEditOutput",
     "ContentEditRequest",
     "ContentEditResult",
+    "CustomQuestionCard",
     "Dimension",
     "DynamicQuestion",
     "FollowDepth",
@@ -102,6 +107,9 @@ __all__ = [
     "ProfileRequest",
     "ProjectItem",
     "QuestionCard",
+    "QuestionOptimizeRequest",
+    "QuestionSuggestion",
+    "QuestionSuggestionSet",
     "ReferenceAnswer",
     "ResumeProfile",
     "SampleAnswer",

@@ -19,7 +19,6 @@ def _make_load_skill_tool(allowed_names: Sequence[str]) -> BaseTool:
     @tool
     def load_skill_through_path(
         skill_name: str,
-        runtime: ToolRuntime,
         file_path: Optional[str] = None,
     ) -> str:
         """

@@ -30,12 +30,24 @@ function runRequest<T>(
       new Promise<T>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, mode)
         const request = run(tx.objectStore(STORE_NAME))
-        request.onsuccess = () => resolve(request.result)
+        let value: T
+        request.onsuccess = () => {
+          value = request.result
+        }
         request.onerror = () => reject(request.error ?? new Error('IndexedDB 操作失败'))
-        tx.oncomplete = () => db.close()
+        // 必须等事务真正提交再 resolve：否则 put 可能在事务回滚后仍报告成功，
+        // 文件夹句柄就悄悄丢了（localStorage 里却还留着文件夹名）。
+        tx.oncomplete = () => {
+          db.close()
+          resolve(value)
+        }
         tx.onerror = () => {
           db.close()
           reject(tx.error ?? new Error('IndexedDB 事务失败'))
+        }
+        tx.onabort = () => {
+          db.close()
+          reject(tx.error ?? new Error('IndexedDB 事务已取消'))
         }
       }),
   )
@@ -73,13 +85,23 @@ export async function queryDirPermission(
   }
 }
 
+export interface PermissionAttempt {
+  state: PermissionState
+  /**
+   * 请求本身的异常。浏览器拒绝弹窗（缺少用户手势）、文件夹已被移动或删除时
+   * 都会走到这里；调用方需要它来判断怎么恢复，不能悄悄当成「用户没授权」。
+   */
+  error?: unknown
+}
+
 export async function requestDirPermission(
   handle: FileSystemDirectoryHandle,
-): Promise<PermissionState> {
+): Promise<PermissionAttempt> {
+  if (typeof handle.requestPermission !== 'function') return { state: 'granted' }
   try {
-    return (await handle.requestPermission?.({ mode: 'readwrite' })) ?? 'granted'
-  } catch {
-    return 'denied'
+    return { state: await handle.requestPermission({ mode: 'readwrite' }) }
+  } catch (error) {
+    return { state: 'prompt', error }
   }
 }
 

@@ -73,3 +73,24 @@ class SampleAnswer(InterviewModel):
         ...,
         description="第一人称、可直接说出口的简短示范回答；纯文本，不含 Markdown",
     )
+
+
+class QuestionSuggestion(InterviewModel):
+    """自拟题的一个改写选项：切入角度 + 可直接提出的问题。"""
+
+    angle: str = Field("", description="这个选项的切入角度，一句话，如「换到线上表现」")
+    question: str = Field(
+        ..., min_length=1, description="改写后可直接提出的面试问题，一句完整的问句"
+    )
+
+
+class QuestionSuggestionSet(InterviewModel):
+    """POST /api/interview/custom/optimize 的模型输出：四个可选问法。
+
+    只做选题辅助：不改写用户的原题、不建线程，选项之间必须角度不同。
+    """
+
+    questions: list[QuestionSuggestion] = Field(
+        default_factory=list, description="改写后的四个备选问题，按推荐程度排序"
+    )
+    summary: str = Field("", description="一句话说明这次改写覆盖了哪些角度")

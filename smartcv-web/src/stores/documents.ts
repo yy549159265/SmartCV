@@ -12,9 +12,11 @@ import {
   requestDirPermission,
   saveDirectoryHandle,
   supportsDirectoryPicker,
+  type PermissionAttempt,
 } from '@/utils/fs/directoryHandle'
 import {
   MARKET_SOURCES_FILE,
+  PROVIDER_CONFIGS_FILE,
   findAvailableName,
   folderFileExists,
   getFolderFileInfo,
@@ -47,6 +49,12 @@ const LS_PENDING = 'smartcv-backup-pending'
 
 const MTIME_TOLERANCE = 2000
 
+/**
+ * 权限请求的兜底超时：浏览器权限气泡没被处理时 requestPermission 可能永远不返回，
+ * 没有兜底会把后面的文件夹操作一起卡死。
+ */
+const PERMISSION_TIMEOUT = 30_000
+
 let dir: FileSystemDirectoryHandle | null = null
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 let writeChain: Promise<unknown> = Promise.resolve()
@@ -54,6 +62,7 @@ let opChain: Promise<unknown> = Promise.resolve()
 let writeErrorShown = false
 let externalWarnShown = false
 let lastSyncedJson: string | null = null
+let permissionTask: Promise<boolean> | null = null
 
 function exclusive<T>(fn: () => Promise<T>): Promise<T> {
   const next = opChain.then(fn, fn)
@@ -62,6 +71,21 @@ function exclusive<T>(fn: () => Promise<T>): Promise<T> {
     () => undefined,
   )
   return next
+}
+
+/** 给可能永远不返回的异步操作加兜底，超时按 fallback 继续，避免卡死调用方。 */
+function withTimeout<T>(task: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false
+    const finish = (value: T) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(fallback), ms)
+    task.then(finish, () => finish(fallback))
+  })
 }
 
 function resumeSnapshot(): unknown {
@@ -77,6 +101,27 @@ function replaceResume(data: unknown): boolean {
   const ok = resumeStore.openResume(data)
   if (ok) lastSyncedJson = JSON.stringify(resumeStore.resume)
   return ok
+}
+
+/**
+ * 把权限申请失败翻译成用户能照着做的说明。
+ * 浏览器不弹提示、站点被禁止、文件夹被移动，处理方式完全不同，不能混成一句「没权限」。
+ */
+function permissionProblemText(state: PermissionState, error?: unknown): string {
+  if (error instanceof DOMException) {
+    if (error.name === 'NotFoundError') {
+      return '备份文件夹已不在原来的位置（可能被移动、重命名或删除），请点「更换文件夹」重新选择。'
+    }
+    if (error.name === 'SecurityError' || error.name === 'NotAllowedError') {
+      return '浏览器没有弹出授权提示。请刷新页面后再点一次；仍然不行，就在地址栏左侧的站点设置里把「文件编辑」改为允许。'
+    }
+    return `申请文件夹权限失败：${error.name}：${error.message || '浏览器没有给出原因'}`
+  }
+  if (error) return `申请文件夹权限失败：${errorText(error)}`
+  if (state === 'denied') {
+    return '浏览器已禁止本站访问文件。请到地址栏左侧的站点设置里把「文件编辑」改为允许，然后刷新页面。'
+  }
+  return '没有等到浏览器的授权结果。请看看地址栏附近有没有权限提示；也可以点「更换文件夹」重新选择。'
 }
 
 function errorText(err: unknown): string {
@@ -153,6 +198,8 @@ export const useDocumentsStore = defineStore('documents', {
     busy: false,
     switching: false,
     initialized: false,
+    /** 最近一次申请权限失败的原因，直接展示给用户，避免「点了没反应」。 */
+    permissionError: '',
   }),
 
   getters: {
@@ -175,10 +222,16 @@ export const useDocumentsStore = defineStore('documents', {
 
       const handle = await loadDirectoryHandle()
       if (!handle) {
+        const hadBinding = this.folderName !== ''
         this.status = 'unbound'
         this.folderName = ''
         this.files = []
         localStorage.removeItem(LS_FOLDER_NAME)
+        // 绑定记录没了（换了访问地址、清过站点数据、浏览器回收了句柄），
+        // 状态行会显示「未设置」，这里补一句提示，免得用户以为按钮坏了。
+        if (hadBinding) {
+          message.warning('备份文件夹的访问记录已失效，请重新选择文件夹')
+        }
         return
       }
 
@@ -193,6 +246,7 @@ export const useDocumentsStore = defineStore('documents', {
       }
 
       this.status = 'ready'
+      this.permissionError = ''
       await this.refreshFiles()
       await this.restoreCurrentFromFolder()
     },
@@ -221,6 +275,7 @@ export const useDocumentsStore = defineStore('documents', {
         const permission = await queryDirPermission(handle)
         this.status =
           permission === 'granted' ? 'ready' : permission === 'denied' ? 'denied' : 'needs-permission'
+        this.permissionError = permission === 'granted' ? '' : permissionProblemText(permission)
 
         if (!sameFolder) this.clearCurrentFile()
 
@@ -253,6 +308,7 @@ export const useDocumentsStore = defineStore('documents', {
       this.lastKnownMtime = 0
       this.lastSyncAt = 0
       this.externalChanged = false
+      this.permissionError = ''
       this.status = supportsDirectoryPicker() ? 'unbound' : 'unsupported'
       localStorage.removeItem(LS_FOLDER_NAME)
       localStorage.removeItem(LS_INDEX)
@@ -262,23 +318,67 @@ export const useDocumentsStore = defineStore('documents', {
       localStorage.removeItem(LS_PENDING)
     },
 
-    async ensurePermission(): Promise<boolean> {
-      if (!dir) {
-        dir = await loadDirectoryHandle()
+    /**
+     * 取得（必要时申请）文件夹读写权限。
+     *
+     * 注意：权限请求可能弹浏览器气泡并一直等用户操作，所以这里带超时兜底；
+     * 而且调用方必须在 exclusive 队列之外调用本方法，否则一个没被处理的权限气泡
+     * 会把同步 / 切换简历等所有后续操作一起卡死。
+     *
+     * wait = false 时，已有权限请求在等待就立即返回 false，让界面能马上提示
+     * 「先去处理浏览器里的权限提示」，而不是陪着一起等超时。
+     */
+    async ensurePermission(wait = true): Promise<boolean> {
+      if (permissionTask) return wait ? permissionTask : false
+
+      const task = (async () => {
         if (!dir) {
-          this.status = 'unbound'
-          return false
+          dir = await loadDirectoryHandle()
+          if (!dir) {
+            this.status = 'unbound'
+            this.permissionError = '找不到备份文件夹的访问记录，请重新选择文件夹。'
+            return false
+          }
         }
-      }
 
-      let permission = await queryDirPermission(dir)
-      if (permission === 'prompt') {
-        permission = await requestDirPermission(dir)
-      }
+        // 直接发起请求，并把调用放在所有 await 之前：浏览器要求 requestPermission
+        // 处在点击带来的用户激活窗口内，先等 queryPermission 可能就错过弹提示的时机了。
+        // 已经授权时 requestPermission 会立即返回 granted，不会弹窗。
+        const request = requestDirPermission(dir)
+        // 授权已有效时请求会立刻返回，这时不该弹这句提示；等一会儿还没结果才提示。
+        const infoTimer = setTimeout(() => message.info('请在浏览器提示里允许访问备份文件夹'), 400)
+        let attempt: PermissionAttempt
+        try {
+          attempt = await withTimeout<PermissionAttempt>(request, PERMISSION_TIMEOUT, {
+            state: 'prompt',
+          })
+        } finally {
+          clearTimeout(infoTimer)
+        }
 
-      this.status =
-        permission === 'granted' ? 'ready' : permission === 'denied' ? 'denied' : 'needs-permission'
-      return permission === 'granted'
+        let permission = attempt.state
+        // 请求本身失败了（没弹窗 / 文件夹没了）就再查一次真实状态，
+        // 好让状态行显示「权限被拒绝」而不是笼统的「需要授权」。
+        if (attempt.error) {
+          permission = await withTimeout(queryDirPermission(dir), PERMISSION_TIMEOUT, 'prompt')
+        }
+
+        this.status =
+          permission === 'granted' ? 'ready' : permission === 'denied' ? 'denied' : 'needs-permission'
+        this.permissionError =
+          permission === 'granted' ? '' : permissionProblemText(attempt.state, attempt.error)
+        if (permission !== 'granted') {
+          console.warn('[备份文件夹] 未获得访问权限', permission, attempt.error)
+        }
+        return permission === 'granted'
+      })()
+
+      permissionTask = task
+      try {
+        return await task
+      } finally {
+        permissionTask = null
+      }
     },
 
     async refreshFiles(): Promise<void> {
@@ -312,13 +412,18 @@ export const useDocumentsStore = defineStore('documents', {
       localStorage.removeItem(LS_CURRENT_MTIME)
     },
 
-    openFile(name: string): Promise<boolean> {
+    async openFile(name: string): Promise<boolean> {
+      // 权限在队列外取：权限气泡可能一直不返回，不能让它占着操作队列。
+      if (!this.isBound) {
+        message.warning('尚未绑定备份文件夹，请先在高级设置里选择文件夹')
+        return false
+      }
+      if (!(await this.ensurePermission(false)) || !dir) {
+        message.warning(this.permissionError || '没有文件夹访问权限，请先在浏览器提示里允许，或重新授权')
+        return false
+      }
+
       return exclusive(async () => {
-        if (!this.isBound) return false
-        if (!(await this.ensurePermission())) {
-          message.warning('没有文件夹访问权限，请重新授权')
-          return false
-        }
         if (!dir) return false
 
         const saved = await this.flush()
@@ -413,13 +518,41 @@ export const useDocumentsStore = defineStore('documents', {
       }
     },
 
-    deleteFile(name: string): Promise<boolean> {
+    /** 读取 OpenAI 设置的多套模型配置（备份文件夹里的 provider-configs.json）。 */
+    async readProviderConfigs(): Promise<unknown | null> {
+      if (!this.isBound) return null
+      if (!(await this.ensurePermission()) || !dir) return null
+      try {
+        return await readBackupJson(dir, PROVIDER_CONFIGS_FILE)
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'NotFoundError') return null
+        message.error(`读取模型配置失败：${errorText(err)}`)
+        return null
+      }
+    },
+
+    /** 写入模型配置库；文件不存在时自动创建。 */
+    async writeProviderConfigs(data: unknown): Promise<boolean> {
+      if (!this.isBound) return false
+      if (!(await this.ensurePermission()) || !dir) return false
+      try {
+        await writeBackupJson(dir, PROVIDER_CONFIGS_FILE, data)
+        return true
+      } catch (err) {
+        message.error(`写入模型配置失败：${errorText(err)}（修改已保存在浏览器）`)
+        return false
+      }
+    },
+
+    async deleteFile(name: string): Promise<boolean> {
+      if (!this.isBound || !name) return false
+      if (!(await this.ensurePermission(false)) || !dir) {
+        message.warning(this.permissionError || '没有文件夹访问权限，请先在浏览器提示里允许，或重新授权')
+        return false
+      }
+
       return exclusive(async () => {
-        if (!this.isBound || !name) return false
-        if (!(await this.ensurePermission()) || !dir) {
-          message.warning('没有文件夹访问权限，请重新授权')
-          return false
-        }
+        if (!dir) return false
 
         const deletingCurrent = this.currentFile?.toLowerCase() === name.toLowerCase()
 
@@ -454,7 +587,9 @@ export const useDocumentsStore = defineStore('documents', {
       })
     },
 
-    createBlank(): Promise<CreateDocumentResult> {
+    async createBlank(): Promise<CreateDocumentResult> {
+      // 权限在队列外取，避免权限气泡卡住其它文件夹操作。
+      const granted = this.isBound ? await this.ensurePermission() : false
       return exclusive<CreateDocumentResult>(async () => {
         if (!this.isBound) {
           this.switching = true
@@ -469,7 +604,7 @@ export const useDocumentsStore = defineStore('documents', {
           return 'ok'
         }
 
-        if (!(await this.ensurePermission()) || !dir) {
+        if (!granted || !dir) {
           this.switching = true
           try {
             replaceResume([])
@@ -518,11 +653,13 @@ export const useDocumentsStore = defineStore('documents', {
       })
     },
 
-    createDocument(
+    async createDocument(
       data: unknown,
       suggestedTitle: string,
       options: { conflict?: 'ask' | 'unique' } = {},
     ): Promise<CreateDocumentResult> {
+      // 权限在队列外取，避免权限气泡卡住其它文件夹操作。
+      const granted = this.isBound ? await this.ensurePermission() : false
       return exclusive<CreateDocumentResult>(async () => {
         const resumeStore = useResumeStore()
         if (!resumeStore.canOpenResume(data)) return 'invalid'
@@ -542,7 +679,7 @@ export const useDocumentsStore = defineStore('documents', {
           return 'ok'
         }
 
-        if (!(await this.ensurePermission()) || !dir) {
+        if (!granted || !dir) {
           this.switching = true
           try {
             replaceResume(data)
@@ -736,19 +873,26 @@ export const useDocumentsStore = defineStore('documents', {
       return this.saveNow({ silent: true })
     },
 
-    sync(): Promise<boolean> {
-      return exclusive(async () => {
+    async sync(): Promise<boolean> {
+      if (this.busy) return false
+      // 点下去就先进入 loading：权限气泡等待期间也有反馈，不会像「没反应」。
+      this.busy = true
+
+      try {
         if (!this.isBound) {
           message.warning('请先选择本地备份文件夹')
           return false
         }
+        // 权限在队列外取：权限气泡可能一直不返回，不能让它占着操作队列。
         if (!(await this.ensurePermission()) || !dir) {
-          message.warning('没有文件夹读写权限，请在浏览器提示中允许，或重新选择文件夹')
+          message.warning(this.permissionError || '没有文件夹读写权限，请在浏览器提示中允许，或重新选择文件夹', {
+            duration: 8000,
+          })
           return false
         }
 
-        this.busy = true
-        try {
+        return await exclusive(async () => {
+          if (!dir) return false
           await this.flush()
           await this.refreshFiles()
 
@@ -800,13 +944,13 @@ export const useDocumentsStore = defineStore('documents', {
             externalWarnShown = false
           }
           return true
-        } catch (err) {
-          message.error(`同步失败：${errorText(err)}`)
-          return false
-        } finally {
-          this.busy = false
-        }
-      })
+        })
+      } catch (err) {
+        message.error(`同步失败：${errorText(err)}`)
+        return false
+      } finally {
+        this.busy = false
+      }
     },
 
     async resolveExternalChange(info: BackupFileInfo): Promise<void> {
@@ -881,10 +1025,13 @@ export const useDocumentsStore = defineStore('documents', {
       await this.loadCurrentFromFolder(info)
     },
 
-    exportJson(): Promise<'saved' | 'unavailable' | 'cancelled'> {
+    async exportJson(): Promise<'saved' | 'unavailable' | 'cancelled'> {
+      if (!this.isBound) return 'unavailable'
+      // 权限在队列外取，避免权限气泡卡住其它文件夹操作。
+      if (!(await this.ensurePermission()) || !dir) return 'unavailable'
+
       return exclusive<'saved' | 'unavailable' | 'cancelled'>(async () => {
-        if (!this.isBound) return 'unavailable'
-        if (!(await this.ensurePermission()) || !dir) return 'unavailable'
+        if (!dir) return 'unavailable'
 
         if (this.externalChanged) {
           const ok = await confirmAction({
@@ -951,7 +1098,15 @@ export const useDocumentsStore = defineStore('documents', {
           positiveText: '保留两份',
           negativeText: '覆盖原文件',
           onPositiveClick: () => {
-            void findAvailableName(dir!, base).then((name) => finish(name))
+            // 读文件夹失败也必须收尾，否则这个 Promise 永远不返回，
+            // exclusive 队列会被永久占住（后续同步 / 切换全部静默失效）。
+            void findAvailableName(dir!, base).then(
+              (name) => finish(name),
+              (err) => {
+                message.error(`读取文件夹失败：${errorText(err)}`)
+                finish(null)
+              },
+            )
           },
           onNegativeClick: () => finish(firstChoice),
           onClose: () => finish(null),

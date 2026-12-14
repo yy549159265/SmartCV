@@ -19,7 +19,7 @@ from agents.resume.interview.schemas.base import (
 
 class TechStackItem(InterviewModel):
     name: str = Field("", description="技术名称，必须来自简历原文")
-    level: TechLevel = Field("掌握", description="简历体现的掌握程度：精通 / 熟练 / 掌握")
+    level: TechLevel = Field("了解", description="简历体现的掌握程度：精通 / 熟练 / 了解")
     refs: Refs = Field(
         default_factory=list,
         description="支撑该等级的简历坐标列表，如 [[0,1,0,0]]；只写坐标，不复制原文",
@@ -31,8 +31,8 @@ class TechStackItem(InterviewModel):
     @field_validator("level", mode="before")
     @classmethod
     def _level_fallback(cls, value):
-        # 模型偶尔写「熟悉 / 了解」；按设计统一降为「掌握」，不因此丢掉整份画像。
-        return value if value in ("精通", "熟练", "掌握") else "掌握"
+        # 模型偶尔写「熟悉」等非约定等级；按设计统一降为「了解」，不因此丢掉整份画像。
+        return value if value in ("精通", "熟练", "了解") else "了解"
 
 
 class ProjectItem(InterviewModel):

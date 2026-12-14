@@ -206,6 +206,9 @@ _FIELD_NAMES = {
     "items": "润色内容",
     "description": "润色描述",
     "context": "参考材料",
+    "text": "识别文字",
+    "prompt": "后处理提示词",
+    "configs": "配置列表",
 }
 
 

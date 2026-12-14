@@ -232,7 +232,7 @@ async function onAuthorizeFromLibrary() {
     await documents.refreshFiles()
     message.success('已获得文件夹读写权限')
   } else {
-    message.warning('未获得文件夹权限，请在浏览器提示中允许后重试')
+    message.error(documents.permissionError || '未获得文件夹权限', { duration: 8000 })
   }
 }
 
@@ -312,11 +312,17 @@ function openBackupSettings() {
                 {{ documents.status === 'denied' ? '文件夹权限被拒绝' : '需要授权才能读取' }}
               </p>
               <p class="library-empty-text">
-                浏览器会在重新打开页面后收回文件夹权限，授权一次即可继续。
+                {{
+                  documents.permissionError ||
+                  '浏览器会在重新打开页面后收回文件夹权限，授权一次即可继续。'
+                }}
               </p>
-              <n-button size="small" type="primary" @click="onAuthorizeFromLibrary">
-                授权访问
-              </n-button>
+              <div class="library-empty-actions">
+                <n-button size="small" type="primary" @click="onAuthorizeFromLibrary">
+                  授权访问
+                </n-button>
+                <n-button size="small" quaternary @click="onBindFromLibrary">重新选择文件夹</n-button>
+              </div>
             </div>
 
             <template v-else>
@@ -709,6 +715,11 @@ function openBackupSettings() {
   gap: 7px;
   padding: 18px 14px;
   text-align: center;
+}
+.library-empty-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
 }
 .library-empty-icon {
   display: inline-flex;

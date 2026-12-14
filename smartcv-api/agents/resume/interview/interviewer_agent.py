@@ -1,8 +1,8 @@
 """面试官 Agent：一轮回答 → 露馅信号 + 反馈 + 下一步候选决策。
 
 一次结构化调用。只带当前卡、对应锚点、当前问题、最近两条记录与进度摘要，
-不重复拼入整份问题包和全部历史；追问 / 动态配额由 `utils.policy.resolve_turn`
-兜底，这里只负责给候选。
+不重复拼入整份问题包和全部历史；追问链与动态追问规则由
+`utils.policy.resolve_turn` 兜底，这里只负责评估与给候选。
 """
 
 from __future__ import annotations
@@ -16,9 +16,13 @@ from agents.resume.interview.schemas import (
     Anchor,
     InterviewerTurn,
     QuestionCard,
+    ResumeProfile,
 )
-from agents.resume.interview.tools.pack import anchor_payload
-from agents.resume.interview.utils.policy import follow_depth_of
+from agents.resume.interview.tools.pack import anchor_payload, profile_payload
+from agents.resume.interview.utils.policy import (
+    MAX_DYNAMIC_PER_INTERVIEW,
+    follow_depth_of,
+)
 from agents.resume.interview.utils.prompts import load_prompt
 from agents.utils.choose_llm import choose_llm
 from schemas.provider import ProviderConfig
@@ -26,7 +30,9 @@ from schemas.provider import ProviderConfig
 logger = logging.getLogger("smartcv")
 
 _INTERVIEWER_PROMPT = load_prompt("interview", "interviewer.md")
+_NORMAL_PROMPT = load_prompt("interview", "normal.md")
 _DEEP_PROMPT = load_prompt("interview", "deep.md")
+_FOLLOW_DEPTH_SLOT = "{{FOLLOW_DEPTH_GUIDE}}"
 _MAX_ANSWER_CHARS = 1600
 
 _DECISION_ALIASES = {
@@ -55,9 +61,8 @@ class InterviewerError(RuntimeError):
 
 
 def _system_prompt(follow_depth: str) -> str:
-    if follow_depth == "deep":
-        return f"{_INTERVIEWER_PROMPT}\n\n{_DEEP_PROMPT}"
-    return _INTERVIEWER_PROMPT
+    guide = _DEEP_PROMPT if follow_depth == "deep" else _NORMAL_PROMPT
+    return _INTERVIEWER_PROMPT.replace(_FOLLOW_DEPTH_SLOT, guide)
 
 
 def _recent(records: list[dict]) -> list[dict]:
@@ -192,10 +197,11 @@ def build_payload(
         item for item in cards if item.get("id") not in done and item.get("id") != card.id
     ]
     asked = set(state.get("asked_followups") or [])
-    used = int((state.get("followup_used") or {}).get(card.id, 0))
     dynamic_count = int(state.get("dynamic_count") or 0)
+    preset_remaining = [follow for follow in card.follow_ups if follow.id not in asked]
+    custom = bool(state.get("custom_mode"))
 
-    return {
+    payload = {
         "scene": state.get("scene") or "project",
         "focus": state.get("focus") or "balanced",
         "follow_depth": follow_depth_of(state) or "normal",
@@ -229,21 +235,22 @@ def build_payload(
         "recent": _recent(state.get("records") or []),
         "digest": (state.get("progress_digest") or [])[-10:],
         "limits": {
-            "followupsUsed": used,
-            "canFollowUp": used < 3,
-            "dynamicLeft": max(0, 5 - dynamic_count),
+            "presetRemaining": len(preset_remaining),
+            # 自由问答不设动态追问上限（-1 表示不限）；题包面试仍按每场 5 条收敛。
+            "dynamicLeft": -1
+            if custom
+            else max(0, MAX_DYNAMIC_PER_INTERVIEW - dynamic_count),
             "remainingCards": len(remaining_cards),
-            "remainingFollowups": [
-                {
-                    "id": follow.id,
-                    "level": follow.level,
-                    "question": follow.question,
-                }
-                for follow in card.follow_ups
-                if follow.id not in asked
-            ],
         },
+        "custom": custom,
     }
+    # 自由问答没有题包证据锚点，给面试官一份画像作为评估回答的事实依据，
+    # 让「结合简历画像」不只是讲解与示例回答才生效。
+    if state.get("scene") == "custom" and state.get("profile"):
+        payload["profile"] = profile_payload(
+            ResumeProfile.model_validate(state["profile"])
+        )
+    return payload
 
 
 async def evaluate(

@@ -197,7 +197,7 @@ InterviewState             仅对话面试：LangGraph 状态 + sqlite 检查点
 用 camelCase，图状态与提示词输入用 snake_case；Pydantic 统一 `alias_generator=to_camel`
 + `populate_by_name=True`，出参 `model_dump(by_alias=True)`。
 
-- `TechStackItem {name, level: 精通|熟练|掌握, refs[], quote}`：模型只输出 `refs`
+- `TechStackItem {name, level: 精通|熟练|了解, refs[], quote}`：模型只输出 `refs`
   坐标；`quote` 由后端按坐标解析原文，供出题与校验，不进入结构化输出 schema。
 - `ProjectItem {id, name, intro, role, techStack[], highlights[]}`：`highlights` 对应
   项目经历里的每个小点，一条一个字符串。
@@ -258,9 +258,9 @@ InterviewState             仅对话面试：LangGraph 状态 + sqlite 检查点
    不生成新问题，也不改写主问题参考答案。
 5. **露馅信号**：每张卡至少 2 条，且要可操作（明确指出回答里可能出现的知识漏洞、
    指标依据不足、个人贡献模糊）；不足时补生成，仍不足返回 502。
-6. **动态追问约束**：单锚点最多追问 3 轮；单场动态问题不超过 5 条；只有出现新锚点、
-   矛盾点、量化指标异常、回答过浅时才允许动态生成；达到轮次上限、当前卡考察点已
-   覆盖或连续两次答非所问时，退出当前锚点进入下一题。
+6. **追问链与动态追问**：预设追问按题包顺序全部问完，不按轮数截断；单场动态问题
+   不超过 5 条；只有出现新锚点、矛盾点、量化指标异常、回答过浅时才允许动态生成；
+   连续两次答非所问时，退出当前锚点进入下一题。
 7. **先场景后方式**：`/pack` 的场景只允许 `scene=project|comprehensive|scenario`；项目面试
    必须选择一个项目并带 `followDepth`，综合面试与排查面试的 `followDepth` 必须为空、
    `focus` 必须为 `balanced`、`projectIds` 必须为空。项目面试可选 `focus`：业务场景只问
@@ -562,7 +562,7 @@ dialog   action → 图入口分发 → interviewer（评估 / 追问 / 下一�
 ```
 
 目录约定与 `marker/` 一致：`graph.py` 只做编排与事件出口；`*_agent.py` 各负责一次模型
-调用；`policy.py` 放追问轮次、动态配额与校验的纯函数；`schemas.py` 是数据结构
+调用；`policy.py` 放追问链推进、动态追问与校验的纯函数；`schemas.py` 是数据结构
 唯一出处；`prompts/<阶段>/*.md` 在模块加载时读取。
 
 **简历分析 Agent**（`resume_agent.py` + `prompts/profile/resume.md`）
@@ -571,7 +571,7 @@ dialog   action → 图入口分发 → interviewer（评估 / 追问 / 下一�
   `temperature=0.2`、超时 120s。不判断真假、不评价优劣，只抽取用户写下的内容。
 - 代码核对：每个锚点的 `quote` 用 `norm_text` 在简历文本里查原文，查不到就丢弃；
   项目 `id` 由代码补全（模型漏给 / 重名时按顺序生成），保证后续问题可关联。
-- 输出不含工作年限；技术栈等级只允许「精通 / 熟练 / 掌握」，其余值按「掌握」处理。
+- 输出不含工作年限；技术栈等级只允许「精通 / 熟练 / 了解」，其余值按「了解」处理。
 - 用户可在页面上编辑画像与锚点；后续问题生成只认用户确认后的结果。
 
 **问题生成 Agent**（`pack_agent.py` + `prompts/pack/*.md`）
@@ -587,8 +587,10 @@ dialog   action → 图入口分发 → interviewer（评估 / 追问 / 下一�
     按目标题量分配。
 - 排查面试从简历技能出发：`primary_techs()` 按技术栈等级、项目使用次数与求职方向排序，
   取前 3 个作为 `task.primaryTechs` 软提示；提示词要求至少 2/3 的卡围绕主技术。
+  项目只用来确认技能是否真实使用过，不是出题主线：整包最多 1 张卡借用具体项目背景，
+  其余卡用假设的业务系统，`projectId` 留空；分组只把 `kind=tech` 的锚点作为可选证据。
   题面允许编造假设性的指标与系统背景（考的是排查能力），但技术名必须来自画像，
-  `projectId` / `anchorId` 可以为空。
+  `anchorId` 可以为空。
 - 每张卡一次产出：主问题、L1/L2/L3 追问链、证据锚点、考察意图、至少 2 条露馅信号、
   覆盖维度与优先级。**出题阶段不生成参考答案**，主问题与追问的 `referenceAnswer`
   都不进入结构化输出；即使模型擅自输出，`prepare_cards` 也会清空。
@@ -630,10 +632,12 @@ dialog   action → 图入口分发 → interviewer（评估 / 追问 / 下一�
 - Prompt 只带当前问题卡、对应锚点、当前问题、最近 2 条答题记录与 `progressDigest`
   （每题一行：主题 / 反馈摘要 / 标签），不重复拼入整份问题包和全部历史。
 - 追问决策由 `policy.resolve_turn` 兜底，模型只给候选，代码决定是否采纳：
-  - 单锚点已追问 3 轮、当前卡考察点已覆盖 → 强制下一题；
-  - 单场动态问题已达 5 条 → 只允许预设追问，预设用完就下一题；
-  - 动态追问必须带触发原因（新锚点 / 矛盾 / 指标异常 / 回答过浅）并关联锚点，
-    否则按预设追问处理；动态问题追加到当前卡的 `dynamicQuestions[]` 并记录来源轮次；
+  - 追问链在出题、建场与读取时统一按 L1 → L2 → L3 稳定排序，同层保持生成顺序；
+  - 按排序后的链路逐条问完预设追问，再进入下一题；连续两次答非所问可提前结束本卡；
+  - 单场动态问题已达 5 条 → 不再补动态追问，预设问完就下一题；
+  - 动态追问的触发原因 / 锚点是追溯元数据，缺失或无效时分别回填「回答过浅」与
+    当前卡锚点，不因此丢弃整条追问；动态问题追加到当前卡的 `dynamicQuestions[]`
+    并记录来源轮次；
   - 连续 2 次答非所问 → 直接下一题；
   - 预设追问 id 不在当前卡剩余追问里 → 视为无效输出，退回预设或下一题，不允许
     模型自造未关联锚点的问题；
@@ -691,7 +695,7 @@ START → dispatch（读 action）
 
 **落地顺序**（每步都可独立验证，先纯函数后模型）：
 
-1. `schemas.py` + `policy.py`：实体、问题包校验、追问与配额纯函数；
+1. `schemas.py` + `policy.py`：实体、问题包校验、追问链与动态追问纯函数；
 2. 简历分析 Agent + `/api/interview/profile`：用示例简历跑通画像与锚点核对；
 3. 问题生成 Agent + `/api/interview/pack`：分组并发、合并校验、对话与清单共用；
 4. 图 + 检查点 + `/api/interview/thread` + 面试官 Agent + `/api/interview/stream`：
@@ -949,7 +953,7 @@ IndexedDB（`utils/interviewDb.ts`，数据库 `smartcv-interview`，v1）：
 7. 提交前跑 `npm run typecheck && npm run build` 与后端 `compileall`。
 8. 是否改了模拟面试？→ 同步第 3.5 / 4.5 / 5.7 / 6.2 节：对话与清单共用题包、
    `/pack` 只出一次且只出题、`/thread` 只建场、进入清单后才生成答案、
-   追问链 / 露馅信号为必填字段、单锚点 ≤3 轮、单场动态 ≤5 条、依据不足时保留缺口
+   追问链 / 露馅信号为必填字段、预设追问链全部问完、单场动态 ≤5 条、依据不足时保留缺口
    并标注假设、检查点按空闲 1h 清理、日志不含简历 / 回答全文。
 9. 是否新增面试数据？→ 画像 / 问题包 / 答题记录只进 IndexedDB，不进业务表；
    `provider` 每轮随请求带，不写检查点。

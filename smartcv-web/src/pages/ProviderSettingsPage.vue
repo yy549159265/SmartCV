@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
 import {
   siAlibabadotcom,
@@ -16,8 +16,14 @@ import {
   asrSettings,
 } from '@/composables/useAsrSettings'
 import { getAgentMd, type AgentMdFile, type AgentMdPayload } from '@/api/agent'
+import { missingProviderFields, testProviderConnections } from '@/api/provider'
 import { renderMarkdown } from '@/utils/markdown'
 import { useDocumentsStore } from '@/stores/documents'
+import {
+  PROVIDER_CONFIGS_STORAGE_KEY,
+  useProviderConfigsStore,
+  type ProviderConfigEntry,
+} from '@/stores/providerConfigs'
 import {
   DEFAULT_MARKET_MOTION,
   MOTION_CHANNELS,
@@ -77,6 +83,7 @@ watch(
 
 const documents = useDocumentsStore()
 const marketSources = useMarketSourcesStore()
+const providerConfigs = useProviderConfigsStore()
 const supportsFolder = supportsDirectoryPicker()
 
 const statusText = computed(() => {
@@ -139,7 +146,7 @@ async function onAuthorize() {
     await documents.refreshFiles()
     message.success('已获得文件夹读写权限')
   } else {
-    message.warning('未获得文件夹权限，请在浏览器地址栏的站点设置中允许后重试')
+    message.error(documents.permissionError || '未获得文件夹权限', { duration: 8000 })
   }
 }
 
@@ -163,16 +170,194 @@ const settings = useStorage('smartcv-provider-settings', {
   model: 'gpt-4o-mini',
 })
 
-const draft = reactive({ ...settings.value })
+/* ---------- OpenAI 多套模型配置 ---------- */
 
-function onSave() {
-  settings.value = { ...draft }
-  message.success('已保存（保存在浏览器本地）')
+const EMPTY_PROVIDER_SETTINGS = {
+  provider: 'openai',
+  baseUrl: '',
+  apiKey: '',
+  model: '',
 }
 
-function onTest() {
-  message.info('连接测试功能开发中：接入后端后即可使用')
+/** 把当前选中的配置卡片同步到其它页面读取的 provider 设置。 */
+function applySelectedProvider() {
+  const entry = providerConfigs.selected
+  if (!entry) return
+  settings.value = {
+    provider: entry.provider,
+    baseUrl: entry.baseUrl,
+    apiKey: entry.apiKey,
+    model: entry.model,
+  }
 }
+
+watch(
+  () => providerConfigs.selectedId,
+  (id) => {
+    if (providerConfigs.selected) applySelectedProvider()
+    // 删掉最后一张卡：其它页面不再有任何可用模型。
+    else if (providerConfigs.loaded && id === '') settings.value = { ...EMPTY_PROVIDER_SETTINGS }
+  },
+)
+
+const showConfigDialog = ref(false)
+const editingConfigId = ref('')
+const configSaving = ref(false)
+const configError = ref('')
+const configDraft = reactive({
+  name: '',
+  baseUrl: '',
+  apiKey: '',
+  /** 这套接口下可选的多个模型名。 */
+  models: [] as string[],
+  /** 编辑时保持原来选中的模型；新增时留空，由存储层取第一个。 */
+  model: '',
+})
+
+function openConfigDialog(entry?: ProviderConfigEntry) {
+  editingConfigId.value = entry?.id ?? ''
+  configDraft.name = entry?.name ?? ''
+  configDraft.baseUrl = entry?.baseUrl ?? ''
+  configDraft.apiKey = entry?.apiKey ?? ''
+  configDraft.models = [...(entry?.models ?? [])]
+  configDraft.model = entry?.model ?? ''
+  configError.value = ''
+  showConfigDialog.value = true
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+async function submitConfig() {
+  configError.value = ''
+  if (!configDraft.name.trim()) {
+    configError.value = '请填写名称'
+    return
+  }
+  if (!configDraft.baseUrl.trim()) {
+    configError.value = '请填写接口地址'
+    return
+  }
+  if (!isHttpUrl(configDraft.baseUrl.trim())) {
+    configError.value = '接口地址需以 http:// 或 https:// 开头'
+    return
+  }
+  if (!configDraft.apiKey.trim()) {
+    configError.value = '请填写 API Key'
+    return
+  }
+  const models = configDraft.models.map((model) => model.trim()).filter(Boolean)
+  if (!models.length) {
+    configError.value = '请至少填写一个模型名称'
+    return
+  }
+
+  configSaving.value = true
+  try {
+    const input = {
+      name: configDraft.name.trim(),
+      baseUrl: configDraft.baseUrl.trim(),
+      apiKey: configDraft.apiKey.trim(),
+      models,
+      model: configDraft.model.trim(),
+    }
+    const editing = editingConfigId.value
+    const ok = editing
+      ? await providerConfigs.update(editing, input)
+      : await providerConfigs.add(input)
+    if (!ok) {
+      configError.value = '名称已被使用，请换一个'
+      return
+    }
+    // 配置改过后，旧的测试结果不再可信。
+    if (editing) delete configTests[editing]
+    applySelectedProvider()
+    showConfigDialog.value = false
+    message.success(editing ? '配置已更新' : '配置已添加')
+  } finally {
+    configSaving.value = false
+  }
+}
+
+async function selectModel(entry: ProviderConfigEntry, model: string) {
+  // 同一张卡切换模型后，旧的测试结果不再对应当前模型。
+  if (entry.model !== model) delete configTests[entry.id]
+  await providerConfigs.selectModel(entry.id, model)
+  applySelectedProvider()
+}
+
+function removeConfig(entry: ProviderConfigEntry) {
+  dialog.warning({
+    title: '删除模型配置？',
+    content: `将从备份库和 provider-configs.json 中删除「${entry.name}」。`,
+    positiveText: '删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      delete configTests[entry.id]
+      await providerConfigs.remove(entry.id)
+    },
+  })
+}
+
+interface ConfigTestState {
+  status: 'testing' | 'ok' | 'error'
+  /** 本次实际测试的模型名，卡片未选中时也能看清测的是哪个。 */
+  model: string
+  reply: string
+  error: string
+  latencyMs: number
+}
+
+const configTests = reactive<Record<string, ConfigTestState>>({})
+
+function configTest(id: string): ConfigTestState | undefined {
+  return configTests[id]
+}
+
+/** 逐个模型测试；接口本身接收列表，后续批量测试无需改后端。 */
+async function onTestConfig(entry: ProviderConfigEntry) {
+  const model = entry.model
+  configTests[entry.id] = { status: 'testing', model, reply: '', error: '', latencyMs: 0 }
+  try {
+    const [result] = await testProviderConnections([
+      {
+        provider: entry.provider,
+        baseUrl: entry.baseUrl,
+        apiKey: entry.apiKey,
+        model,
+      },
+    ])
+    if (!result) throw new Error('没有返回测试结果')
+    configTests[entry.id] = {
+      status: result.ok ? 'ok' : 'error',
+      model: result.model || model,
+      reply: result.reply,
+      error: result.error,
+      latencyMs: result.latencyMs,
+    }
+  } catch (err) {
+    configTests[entry.id] = {
+      status: 'error',
+      model,
+      reply: '',
+      error: err instanceof Error ? err.message : String(err),
+      latencyMs: 0,
+    }
+  }
+}
+
+const providerSyncText = computed(() => {
+  if (!supportsFolder) return '配置只保存在当前浏览器'
+  if (!documents.isBound) return '未绑定数据文件夹，配置暂存在浏览器本地'
+  if (providerConfigs.savedToFolder) return '已同步到数据文件夹 · provider-configs.json'
+  return '已保存在浏览器；数据文件夹暂不可写，授权后会重新同步'
+})
 
 const md = ref<AgentMdPayload>({ prompts: [], skills: [] })
 const selected = ref<AgentMdFile | null>(null)
@@ -410,6 +595,9 @@ const activeAsrLabel = computed(
   () => ASR_MODE_OPTIONS.find((item) => item.value === asrSettings.value.mode)?.label ?? '',
 )
 
+/** 文字后处理复用「OpenAI 设置」，缺配置时在开关下面直接提示。 */
+const openaiMissing = computed(() => missingProviderFields(settings.value))
+
 const fetchModeHint = computed(
   () => FETCH_MODE_OPTIONS.find((item) => item.value === marketResearch.value.fetchMode)?.hint ?? '',
 )
@@ -544,20 +732,46 @@ function resetResearch() {
   message.success('已恢复默认采集参数')
 }
 
+/** 进入页面 / 切回页面时先读最新数据，读完再同步到其它页面使用的 provider 设置。 */
+function loadProviderConfigs() {
+  void providerConfigs.load(true).then(applySelectedProvider)
+}
+
+// 另一个浏览器窗口改了配置：立即对齐，避免这里拿旧数据再写回去。
+function onStorageChange(event: StorageEvent) {
+  if (event.key !== null && event.key !== PROVIDER_CONFIGS_STORAGE_KEY) return
+  loadProviderConfigs()
+}
+
+function onVisibilityChange() {
+  if (!document.hidden) loadProviderConfigs()
+}
+
 onMounted(() => {
+  loadProviderConfigs()
   void marketSources.load(true)
+  window.addEventListener('storage', onStorageChange)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
-// 从其他分组切回市场洞察时重新对齐一次文件，外部改过 JSON 也能反映到界面。
+onBeforeUnmount(() => {
+  window.removeEventListener('storage', onStorageChange)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
+
+// 从其他分组切回时重新对齐一次文件，外部改过 JSON 也能反映到界面。
 watch(tab, (value) => {
+  if (value === 'provider') loadProviderConfigs()
   if (value === 'market') void marketSources.load(true)
 })
 
-// 文件夹刚完成授权时补读一次，避免界面一直停在浏览器缓存版本。
+// 文件夹刚完成授权时补读文件，避免界面一直停在浏览器缓存版本。
 watch(
   () => documents.status,
   (value) => {
-    if (value === 'ready' && tab.value === 'market') void marketSources.load(true)
+    if (value !== 'ready') return
+    loadProviderConfigs()
+    if (tab.value === 'market') void marketSources.load(true)
   },
 )
 
@@ -585,24 +799,24 @@ async function openMd() {
           <div class="nav-caption">配置项</div>
           <button
             class="nav-item"
-            :class="{ active: tab === 'provider' }"
-            @click="tab = 'provider'"
-          >
-            <span class="nav-icon"><IconGlyph name="sliders-horizontal" :size="16" /></span>
-            <span class="nav-copy">
-              <span class="nav-label">OpenAI 设置</span>
-              <span class="nav-hint">接口地址与模型</span>
-            </span>
-          </button>
-          <button
-            class="nav-item"
             :class="{ active: tab === 'backup' }"
             @click="tab = 'backup'"
           >
             <span class="nav-icon"><IconGlyph name="folder" :size="16" /></span>
             <span class="nav-copy">
               <span class="nav-label">本地备份</span>
-              <span class="nav-hint">文件夹与导出位置</span>
+              <span class="nav-hint">本地数据存放位置</span>
+            </span>
+          </button>
+          <button
+            class="nav-item"
+            :class="{ active: tab === 'provider' }"
+            @click="tab = 'provider'"
+          >
+            <span class="nav-icon"><IconGlyph name="sliders-horizontal" :size="16" /></span>
+            <span class="nav-copy">
+              <span class="nav-label">OpenAI 设置</span>
+              <span class="nav-hint">多套模型配置</span>
             </span>
           </button>
           <button
@@ -642,7 +856,7 @@ async function openMd() {
               <div class="panel-head-copy">
                 <h2 class="panel-title">OpenAI 设置</h2>
                 <p class="panel-desc">
-                  支持任何兼容 OpenAI 格式的接口地址与模型名。保存后，优化对话与提示词增强都会使用这里的配置。
+                  支持任何兼容 OpenAI 格式的接口地址与模型名。每套配置可保存多个模型，单选框决定当前使用的模型。
                 </p>
               </div>
               <span class="panel-badge">
@@ -651,53 +865,155 @@ async function openMd() {
               </span>
             </div>
 
-            <div class="form">
-              <div class="field-row">
-                <div class="field-info">
-                  <span class="field-label">接口地址</span>
-                  <span class="field-hint">Base URL，需兼容 OpenAI 接口格式</span>
+            <div class="provider-grid">
+              <article
+                v-for="entry in providerConfigs.entries"
+                :key="entry.id"
+                class="provider-card"
+                :class="{ active: providerConfigs.selectedId === entry.id }"
+              >
+                <div class="provider-card-head">
+                  <span class="provider-card-name">{{ entry.name }}</span>
+                  <div class="provider-card-actions">
+                    <button
+                      type="button"
+                      class="provider-card-action"
+                      title="编辑配置"
+                      aria-label="编辑配置"
+                      @click="openConfigDialog(entry)"
+                    >
+                      <IconGlyph name="pen-line" :size="13" />
+                    </button>
+                    <button
+                      type="button"
+                      class="provider-card-action danger"
+                      title="删除配置"
+                      aria-label="删除配置"
+                      @click="removeConfig(entry)"
+                    >
+                      <IconGlyph name="trash-2" :size="13" />
+                    </button>
+                  </div>
                 </div>
-                <div class="field-control">
-                  <n-input
-                    v-model:value="draft.baseUrl"
-                    placeholder="https://api.openai.com/v1"
-                  />
-                </div>
-              </div>
 
-              <div class="field-row">
-                <div class="field-info">
-                  <span class="field-label">API Key</span>
-                  <span class="field-hint">只写入当前浏览器，不会上传到其他服务</span>
+                <div class="provider-card-choice">
+                  <n-radio-group
+                    :value="providerConfigs.selectedId === entry.id ? entry.model : ''"
+                    @update:value="
+                      (value: string | number) => selectModel(entry, String(value))
+                    "
+                  >
+                    <n-radio v-for="model in entry.models" :key="model" :value="model">
+                      <span class="provider-card-model">{{ model }}</span>
+                    </n-radio>
+                  </n-radio-group>
                 </div>
-                <div class="field-control">
-                  <n-input
-                    v-model:value="draft.apiKey"
-                    type="password"
-                    show-password-on="click"
-                    placeholder="sk-..."
-                  />
-                </div>
-              </div>
 
-              <div class="field-row">
-                <div class="field-info">
-                  <span class="field-label">模型名称</span>
-                  <span class="field-hint">例如 gpt-4o-mini、gpt-4.1</span>
+                <div
+                  class="provider-card-result"
+                  :class="[configTest(entry.id)?.status, { empty: !configTest(entry.id) }]"
+                >
+                  <template v-if="configTest(entry.id)?.status === 'testing'">
+                    正在测试…
+                  </template>
+                  <template v-else-if="configTest(entry.id)">
+                    <span class="provider-card-result-head">
+                      {{ configTest(entry.id)?.status === 'ok' ? '可用' : '不可用' }} ·
+                      {{ configTest(entry.id)?.model }}
+                      <template v-if="configTest(entry.id)?.latencyMs">
+                        · {{ configTest(entry.id)?.latencyMs }} ms
+                      </template>
+                    </span>
+                    <span class="provider-card-result-body">
+                      {{
+                        configTest(entry.id)?.status === 'ok'
+                          ? configTest(entry.id)?.reply || '模型返回空内容'
+                          : configTest(entry.id)?.error
+                      }}
+                    </span>
+                  </template>
                 </div>
-                <div class="field-control">
-                  <n-input v-model:value="draft.model" placeholder="gpt-4o-mini" />
-                </div>
-              </div>
+
+                <n-button
+                  class="provider-card-test"
+                  size="tiny"
+                  :loading="configTest(entry.id)?.status === 'testing'"
+                  @click="onTestConfig(entry)"
+                >
+                  测试连接
+                </n-button>
+              </article>
+
+              <button type="button" class="provider-add-card" @click="openConfigDialog()">
+                <span class="provider-add-icon"><IconGlyph name="plus" :size="20" /></span>
+                <span class="provider-add-text">增加</span>
+              </button>
             </div>
 
             <footer class="panel-foot">
-              <p class="foot-note">配置保存后立即生效，并按当前浏览器分别保存。</p>
-              <div class="foot-actions">
-                <n-button size="small" quaternary @click="onTest">测试连接</n-button>
-                <n-button size="small" type="primary" @click="onSave">保存设置</n-button>
-              </div>
+              <p class="foot-note">{{ providerSyncText }}</p>
             </footer>
+
+            <n-modal
+              v-model:show="showConfigDialog"
+              preset="card"
+              :title="editingConfigId ? '编辑模型配置' : '增加模型配置'"
+              style="width: 460px"
+              :bordered="false"
+            >
+              <div class="config-form">
+                <label class="config-field">
+                  <span class="config-label">名称</span>
+                  <n-input
+                    v-model:value="configDraft.name"
+                    placeholder="例如 DeepSeek 官方"
+                    @keyup.enter="submitConfig"
+                  />
+                </label>
+                <label class="config-field">
+                  <span class="config-label">接口地址</span>
+                  <n-input
+                    v-model:value="configDraft.baseUrl"
+                    placeholder="https://api.openai.com/v1"
+                    @keyup.enter="submitConfig"
+                  />
+                </label>
+                <label class="config-field">
+                  <span class="config-label">API Key</span>
+                  <n-input
+                    v-model:value="configDraft.apiKey"
+                    type="password"
+                    show-password-on="click"
+                    placeholder="sk-..."
+                    @keyup.enter="submitConfig"
+                  />
+                </label>
+                <div class="config-field">
+                  <span class="config-label">模型名称</span>
+                  <n-dynamic-tags
+                    v-model:value="configDraft.models"
+                    :input-props="{ placeholder: '输入模型名，回车添加，可添加多个' }"
+                  />
+                </div>
+                <p v-if="configError" class="config-error">{{ configError }}</p>
+              </div>
+
+              <template #footer>
+                <div class="config-actions">
+                  <n-button size="small" quaternary @click="showConfigDialog = false">
+                    取消
+                  </n-button>
+                  <n-button
+                    size="small"
+                    type="primary"
+                    :loading="configSaving"
+                    @click="submitConfig"
+                  >
+                    保存
+                  </n-button>
+                </div>
+              </template>
+            </n-modal>
           </template>
 
           <template v-else-if="tab === 'backup'">
@@ -705,7 +1021,7 @@ async function openMd() {
               <div class="panel-head-copy">
                 <h2 class="panel-title">本地备份</h2>
                 <p class="panel-desc">
-                  选一个电脑上的文件夹当简历库：每份简历存成一个 JSON 文件，导出的 PDF 也写到这里。
+                  选一个电脑上的文件夹作为 SmartCV 的本地数据目录：简历 JSON、导出的 PDF、模型配置与市场来源网址都存放在这里。
                   文件只留在本机，不会上传。
                 </p>
               </div>
@@ -718,8 +1034,8 @@ async function openMd() {
             <div class="form">
               <div class="field-row">
                 <div class="field-info">
-                  <span class="field-label">备份文件夹</span>
-                  <span class="field-hint">Chrome / Edge 支持；选择后浏览器会询问读写权限</span>
+                  <span class="field-label">数据文件夹</span>
+                  <span class="field-hint">Chrome / Edge 支持；简历、模型配置与导出文件都写到这里</span>
                 </div>
                 <div class="field-control">
                   <div class="backup-folder-row">
@@ -742,6 +1058,9 @@ async function openMd() {
                     </span>
                     <span class="backup-hint">文件夹内 {{ documents.files.length }} 份简历</span>
                   </div>
+                  <p v-if="documents.permissionError" class="backup-warn">
+                    {{ documents.permissionError }}
+                  </p>
                   <p v-if="!supportsFolder" class="backup-warn">
                     当前浏览器不支持选择文件夹，请使用 Chrome 或 Edge。其他功能（包括下载到电脑）不受影响。
                   </p>
@@ -788,7 +1107,7 @@ async function openMd() {
             </div>
 
             <footer class="panel-foot">
-              <p class="foot-note">断开连接只会忘记这个文件夹，不会删除里面的 JSON / PDF 文件。</p>
+              <p class="foot-note">断开连接只会忘记这个文件夹，不会删除里面的简历、模型配置与 PDF 文件。</p>
               <span class="backup-foot-note">JSON 与「导出 JSON」格式完全一致</span>
             </footer>
           </template>
@@ -1546,10 +1865,8 @@ async function openMd() {
                           <IconGlyph name="info" :size="13" />
                         </span>
                       </template>
-                      可以用系统或输入法自带的语音输入，比如 Windows 语音输入、macOS
-                      听写、手机输入法的语音转文字；另外也可以试试豆包、VocoType
-                      等第三方语音输入工具。
-                    </n-tooltip>
+                      1. 服务器用的 sherpa-onnx-sense-voice-small 模型不是很准确，所以推荐启动后处理。<br>
+                      2. 更推荐直接用豆包，Handy，PomeType，VocoType等语音输入法代替麦克风，避免浪费Token                    </n-tooltip>
                   </span>
                   <span class="field-hint">点击切换，悬浮查看说明</span>
                 </div>
@@ -1636,11 +1953,42 @@ async function openMd() {
                   </div>
                 </div>
               </div>
+
+              <div class="field-row">
+                <div class="field-info">
+                  <span class="field-label asr-label">
+                    文字后处理
+                    <n-tooltip trigger="hover" :style="{ maxWidth: '420px' }">
+                      <template #trigger>
+                        <span class="asr-tip" tabindex="0" aria-label="文字后处理说明">
+                          <IconGlyph name="info" :size="13" />
+                        </span>
+                      </template>
+                      识别完成后用大模型纠错；复用「OpenAI 设置」里的接口与模型
+                    </n-tooltip>
+                  </span>
+                </div>
+                <div class="field-control">
+                  <n-switch v-model:value="asrSettings.postprocess.enabled" />
+                  <div v-if="asrSettings.postprocess.enabled" class="postprocess-editor">
+                    <n-input
+                      v-model:value="asrSettings.postprocess.prompt"
+                      type="textarea"
+                      :autosize="{ minRows: 8, maxRows: 20 }"
+                      placeholder="写清楚要模型如何纠正识别文字；留空时使用默认提示词"
+                    />
+                    <span v-if="openaiMissing.length" class="collector-card-warn">
+                      需要先在「OpenAI 设置」填齐：{{ openaiMissing.join('、') }}
+                    </span>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <footer class="panel-foot">
               <p class="foot-note">
-                设置只保存在当前浏览器；DeepSeek 模式会把录音临时上传到所填接口。
+                设置只保存在当前浏览器；识别时录音会临时发送到所选识别服务，开启后处理时识别文字会交给
+                OpenAI 设置里的模型。
               </p>
             </footer>
           </template>
@@ -1998,6 +2346,217 @@ async function openMd() {
   flex: none;
 }
 
+/* ---------- OpenAI 多套模型配置 ---------- */
+.provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 232px);
+  gap: 14px;
+  padding: 20px 22px;
+}
+.provider-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  aspect-ratio: 1 / 1;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel-bg);
+  transition:
+    border-color 0.16s var(--ease),
+    box-shadow 0.16s var(--ease),
+    transform 0.16s var(--ease);
+}
+.provider-card:hover {
+  transform: translateY(-1px);
+  border-color: var(--border-strong, #c7ccda);
+  box-shadow: 0 8px 20px -16px rgba(28, 33, 48, 0.5);
+}
+.provider-card.active {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  box-shadow: inset 0 0 0 1px rgba(71, 83, 199, 0.16);
+}
+.provider-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.provider-card-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+  word-break: break-word;
+}
+.provider-card-actions {
+  display: flex;
+  flex: none;
+  gap: 1px;
+}
+.provider-card-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition:
+    background 0.16s var(--ease),
+    color 0.16s var(--ease);
+}
+.provider-card-action:hover {
+  background: var(--surface-soft);
+  color: var(--primary-hover);
+}
+.provider-card-action.danger:hover {
+  color: #c0392b;
+}
+.provider-card-choice {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  max-height: 92px;
+  overflow-y: auto;
+}
+.provider-card-choice :deep(.n-radio-group) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+}
+.provider-card-choice :deep(.n-radio) {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  margin: 0;
+}
+.provider-card-choice :deep(.n-radio__label) {
+  min-width: 0;
+  padding-left: 7px;
+}
+.provider-card-model {
+  display: block;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+.provider-card.active .provider-card-model {
+  color: var(--primary-hover);
+  font-weight: 600;
+}
+.provider-card-result {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--surface-soft);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-tertiary);
+}
+.provider-card-result.empty {
+  padding: 0;
+  background: transparent;
+}
+.provider-card-result.ok {
+  background: color-mix(in srgb, var(--success) 8%, var(--panel-bg));
+  color: var(--text-secondary);
+}
+.provider-card-result.error {
+  background: color-mix(in srgb, #c0392b 7%, var(--panel-bg));
+  color: #a93226;
+}
+.provider-card-result-head {
+  display: block;
+  font-weight: 600;
+}
+.provider-card-result-body {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.provider-card-test {
+  flex: none;
+  width: 100%;
+}
+.provider-add-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  border: 1px dashed var(--border-strong, #c7ccda);
+  border-radius: 14px;
+  background: var(--surface-soft);
+  color: var(--text-tertiary);
+  font-size: 13px;
+  cursor: pointer;
+  transition:
+    border-color 0.16s var(--ease),
+    background 0.16s var(--ease),
+    color 0.16s var(--ease);
+}
+.provider-add-card:hover {
+  border-color: var(--primary);
+  background: var(--primary-faint);
+  color: var(--primary-hover);
+}
+.provider-add-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--panel-bg);
+}
+.provider-add-text {
+  font-weight: 500;
+}
+
+.config-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.config-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.config-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #c0392b;
+}
+.config-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* ---------- 市场洞察设置 ---------- */
 .settings-sections {
   display: flex;
@@ -2113,6 +2672,13 @@ async function openMd() {
   color: var(--text-tertiary);
   cursor: help;
   transition: color 0.16s var(--ease);
+}
+/* 文字后处理开关下方的提示词编辑区。 */
+.postprocess-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
 }
 .asr-tip:hover,
 .asr-tip:focus-visible {
@@ -3253,6 +3819,13 @@ async function openMd() {
   .md-layout {
     height: calc(100vh - 340px);
     min-height: 360px;
+  }
+}
+@media (max-width: 520px) {
+  .provider-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 16px;
   }
 }
 @media (max-width: 760px) {

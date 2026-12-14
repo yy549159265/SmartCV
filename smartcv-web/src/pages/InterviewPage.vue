@@ -23,7 +23,7 @@ import type {
   TokenUsage,
   UseMode,
 } from '@/api/interview'
-import { useInterviewStore } from '@/stores/interview'
+import { useInterviewStore, type InterviewRoute } from '@/stores/interview'
 import { useResumeStore } from '@/stores/resume'
 import { message } from '@/utils/feedback'
 import { formatDateTime, formatTokenCount, usageTitle } from '@/utils/interview'
@@ -81,32 +81,53 @@ function stepUsage(usage: TokenUsage | null) {
   return { tokens: formatTokenCount(usage.totalTokens), title: usageTitle(usage) }
 }
 
-const steps = computed(() => [
-  { n: 1, label: '确认简历', desc: '画像与证据锚点', usage: stepUsage(store.profileUsage) },
-  { n: 2, label: '选择面试场景', desc: '项目、综合或排查' },
-  { n: 3, label: '生成问题包', desc: '确认题量与追问', usage: stepUsage(store.packUsage) },
-  { n: 4, label: '选择面试方式', desc: '对话或清单' },
-  {
-    n: 5,
-    label: store.reviewSession
-      ? store.reviewSession.useMode === 'checklist'
-        ? '清单回看'
-        : '面试回看'
-      : inInterview.value
-        ? '对话面试'
-        : useMode.value === 'checklist'
-          ? '清单自测'
-          : '对话面试',
-    desc: store.reviewSession
-      ? '只读查看历史记录'
-      : inInterview.value
-        ? '作答、讲解与复盘'
-        : useMode.value === 'checklist'
-          ? '筛选与展开参考答案'
-          : '开始作答',
-    usage: stepUsage(store.roomUsage),
-  },
-])
+/** 自由问答：题包只有用户自拟的一道题，步骤里不出现出题包与选方式。 */
+const isCustom = computed(() => store.packRecord?.scene === 'custom')
+
+const steps = computed(() => {
+  if (isCustom.value) {
+    return [
+      { n: 1, label: '确认简历', desc: '画像与证据锚点', usage: stepUsage(store.profileUsage) },
+      { n: 2, label: '输入面试问题', desc: '自拟题目，直接对话' },
+      {
+        n: 5,
+        label: store.reviewSession ? '对话回看' : '对话面试',
+        desc: store.reviewSession
+          ? '只读查看历史记录'
+          : inInterview.value
+            ? '作答、讲解与示例'
+            : '自拟问题，直接作答',
+        usage: stepUsage(store.roomUsage),
+      },
+    ]
+  }
+  return [
+    { n: 1, label: '确认简历', desc: '画像与证据锚点', usage: stepUsage(store.profileUsage) },
+    { n: 2, label: '选择面试场景', desc: '项目、综合或排查' },
+    { n: 3, label: '生成问题包', desc: '确认题量与追问', usage: stepUsage(store.packUsage) },
+    { n: 4, label: '选择面试方式', desc: '对话或清单' },
+    {
+      n: 5,
+      label: store.reviewSession
+        ? store.reviewSession.useMode === 'checklist'
+          ? '清单回看'
+          : '面试回看'
+        : inInterview.value
+          ? '对话面试'
+          : useMode.value === 'checklist'
+            ? '清单自测'
+            : '对话面试',
+      desc: store.reviewSession
+        ? '只读查看历史记录'
+        : inInterview.value
+          ? '作答、讲解与复盘'
+          : useMode.value === 'checklist'
+            ? '筛选与展开参考答案'
+            : '开始作答',
+      usage: stepUsage(store.roomUsage),
+    },
+  ]
+})
 
 const hasResume = computed(() => resumeStore.resume.length > 0)
 const profileRecord = computed(() => store.profileRecord)
@@ -129,10 +150,16 @@ const activeSeen = computed(() => {
     : record.seenCardIds
 })
 
-const historyItems = computed(() => {
-  const active = store.activeSession
-  const finished = store.finishedSessions
-  return active ? [active, ...finished] : finished
+/** 两条路线各自可以有一场进行中的面试，最近面试里都要能看到。 */
+const historyItems = computed(() => [...store.activeSessions, ...store.finishedSessions])
+
+/** 当前路线正在答题时，第 2 步不再提供指向它自己的「继续上次」；另一条路线始终保留。 */
+const resumeHints = computed(() => {
+  const hide = (route: InterviewRoute) => store.route === route && store.routeHints[route]?.active
+  return {
+    pack: hide('pack') ? null : store.routeHints.pack,
+    custom: hide('custom') ? null : store.routeHints.custom,
+  }
 })
 
 const inProgress = computed(
@@ -143,7 +170,8 @@ const inProgress = computed(
 
 const contentInitial = computed(() => {
   const pack = packRecord.value
-  if (!pack || store.packStale) return null
+  // 自由问答没有出题包，回到场景页时按默认项目面试预填。
+  if (!pack || store.packStale || pack.scene === 'custom') return null
   return {
     scene: (pack.scene === 'scenario'
       ? 'scenario'
@@ -159,7 +187,9 @@ const contentInitial = computed(() => {
 const interviewHint = computed(() => {
   if (!packRecord.value) return ''
   if (store.expired) {
-    return '这场对话面试的服务端记录已过期，无法继续作答；题目与追问仍可查看。'
+    return isCustom.value
+      ? '这场对话面试的服务端记录已过期，可以重新输入题目再练一遍。'
+      : '这场对话面试的服务端记录已过期，无法继续作答；题目与追问仍可查看。'
   }
   if (store.packStale) {
     return '简历画像在出题后修改过，本场仍使用开始时的画像；想要新题请重新生成。'
@@ -175,6 +205,13 @@ function canGo(n: number): boolean {
     store.creatingThread
   ) {
     return n === step.value
+  }
+  // 自由问答只有「确认简历 → 输入问题 → 对话」三步，没有题包与方式选择。
+  if (isCustom.value) {
+    if (n === 1) return true
+    if (n === 2) return Boolean(profileRecord.value)
+    if (n === 5) return Boolean(store.reviewSession) || canResume.value
+    return false
   }
   // 画像改过以后旧题包作废，出题之后的所有步骤都锁住，必须先在当前步骤重新生成。
   if (store.packStale && n >= 3) return false
@@ -230,6 +267,56 @@ async function onGenerate(options: {
     return
   }
   genError.value = store.error || '问题包生成失败，请重试'
+}
+
+/** 自由问答：用一句自拟题目直接建场，成功后跳过题包与方式选择进入面谈室。 */
+async function onDirect(question: string) {
+  genError.value = ''
+  const ok = await store.startCustom(question)
+  if (ok) {
+    useMode.value = 'dialog'
+    modeConfirmed.value = true
+    step.value = 5
+    return
+  }
+  genError.value = store.error || '进入面试失败，请重试'
+}
+
+/** 第 2 步「AI 优化题目」：只改写问法，不开始面试。 */
+async function onOptimize(question: string) {
+  await store.optimizeCustomQuestion(question)
+}
+
+/** 从「继续上次」切回另一条路线：恢复它的题包 / 线程，并落到对应步骤。 */
+async function onResumeRoute(route: InterviewRoute) {
+  genError.value = ''
+  await store.switchRoute(route)
+  if (store.reviewSession) {
+    step.value = 5
+    return
+  }
+  if (store.packRecord?.scene === 'custom') {
+    useMode.value = 'dialog'
+    if (store.expired || !inInterview.value) {
+      step.value = 2
+      return
+    }
+    modeConfirmed.value = true
+    step.value = 5
+    return
+  }
+  useMode.value = store.packRecord?.useMode ?? 'dialog'
+  if (inInterview.value) {
+    modeConfirmed.value = true
+    step.value = 5
+    return
+  }
+  if (store.packRecord?.useMode === 'checklist' && store.checklistSessionId) {
+    modeConfirmed.value = true
+    step.value = 5
+    return
+  }
+  step.value = store.packRecord ? 4 : 2
 }
 
 async function onSelectMode(mode: UseMode) {
@@ -346,7 +433,15 @@ onMounted(async () => {
   await store.init()
   await store.syncResume()
   if (packRecord.value) useMode.value = packRecord.value.useMode
-  if (store.packStale) {
+  if (isCustom.value) {
+    // 自由问答没有题包：有进行中的线程就回面谈室，否则回输入题目。
+    if (store.packStale || !inInterview.value) {
+      step.value = 2
+    } else {
+      modeConfirmed.value = true
+      step.value = 5
+    }
+  } else if (store.packStale) {
     // 画像与旧题包对不上：停在场景步骤，先按当前画像重新生成。
     step.value = 2
   } else if (inInterview.value) {
@@ -448,7 +543,13 @@ watch(
             <div v-if="step === 5 && interviewHint && !store.reviewSession" class="banner warn">
               <IconGlyph name="info" :size="15" />
               <span class="banner-text">{{ interviewHint }}</span>
-              <button class="banner-btn" type="button" @click="onPackBack">重新出题</button>
+              <button
+                class="banner-btn"
+                type="button"
+                @click="isCustom ? (step = 2) : onPackBack()"
+              >
+                {{ isCustom ? '重新输入' : '重新出题' }}
+              </button>
             </div>
 
             <div v-if="(step === 3 || step === 4) && store.packStale" class="banner warn">
@@ -502,15 +603,21 @@ watch(
               </div>
             </template>
 
-            <!-- 2 选择面试场景 -->
+            <!-- 2 选择面试场景 / 输入自由问答题目 -->
             <ScenePicker
               v-else-if="step === 2 && profileRecord"
               :profile="profileRecord.profile"
-              :generating="store.generating"
+              :generating="store.generating || store.creatingThread"
               :error="genError"
               :initial="contentInitial"
+              :resume="resumeHints"
+              :optimizing="store.optimizingQuestion"
+              :options="store.questionOptions"
               @back="step = 1"
               @generate="onGenerate"
+              @direct="onDirect"
+              @resume="onResumeRoute"
+              @optimize="onOptimize"
             />
 
             <!-- 3 生成问题包 -->
@@ -578,6 +685,19 @@ watch(
                 v-else-if="canResume"
                 @restart="onRestart"
               />
+              <div v-else-if="isCustom" class="state-card">
+                <span class="state-icon">
+                  <IconGlyph name="info" :size="22" />
+                </span>
+                <h2>这场对话面试已过期</h2>
+                <p>
+                  服务端记录已经清理，重新输入题目就能再练一遍；已完成的作答仍保留在左侧「最近面试」。
+                </p>
+                <button class="btn primary" type="button" @click="step = 2">
+                  重新输入问题
+                  <IconGlyph name="arrow-right" :size="15" />
+                </button>
+              </div>
               <PackList
                 v-else-if="activeCards"
                 :cards="activeCards"

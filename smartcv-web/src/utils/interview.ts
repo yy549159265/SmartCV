@@ -61,6 +61,7 @@ export const SCENE_LABEL: Record<Scene, string> = {
   project: '项目面试',
   comprehensive: '综合面试',
   scenario: '排查面试',
+  custom: '自由问答',
   checklist: '清单自测',
 }
 

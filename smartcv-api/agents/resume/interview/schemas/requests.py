@@ -199,7 +199,11 @@ class ContentEditRequest(InterviewModel):
 
 
 class ThreadRequest(InterviewModel):
-    """POST /api/interview/thread：出题后选对话面试，再创建检查点。"""
+    """POST /api/interview/thread：题包或自拟问题 -> 创建对话面试检查点。
+
+    两种入口二选一：普通出题传 `cards`（至少一张）；自由问答传 `customQuestion`，
+    后端把它做成一题卡直接建场，不经过问题包生成。
+    """
 
     profile: ResumeProfile = Field(
         ..., description="用户确认后的画像；建场后作为面试官反馈与追问的唯一事实来源"
@@ -208,10 +212,17 @@ class ThreadRequest(InterviewModel):
         default_factory=list, description="画像里保留的证据锚点"
     )
     cards: list[QuestionCard] = Field(
-        ..., min_length=1, description="已生成的问题卡；建场只读取它，不重新出题"
+        default_factory=list,
+        description="已生成的问题卡；customQuestion 为空时必填，建场只读取它，不重新出题",
+    )
+    custom_question: str = Field(
+        "",
+        max_length=2000,
+        description="自由问答：用户自拟的面试问题；有值时忽略 cards，直接生成一道单题卡",
     )
     scene: Scene = Field(
-        "project", description="出题场景：project / comprehensive / scenario"
+        "project",
+        description="出题场景：project / comprehensive / scenario；自由问答固定为 custom",
     )
     follow_depth: FollowDepth | None = Field(
         None, description="仅项目面试使用：normal 常规 / deep 深度追问"
@@ -224,6 +235,35 @@ class ThreadRequest(InterviewModel):
         "dialog", description="只有 dialog 会创建线程；清单自测在浏览器端消费问题卡"
     )
 
+    @field_validator("custom_question", mode="before")
+    @classmethod
+    def _strip_custom_question(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class QuestionOptimizeRequest(InterviewModel):
+    """POST /api/interview/custom/optimize：把自拟题改写成四个可选问法。
+
+    只做选题辅助，不建线程、不落库；画像有值时用于让选项更贴合简历，
+    没有时按通用技术面试标准改写。
+    """
+
+    provider: ProviderConfig = Field(..., description="本次请求自带的模型配置")
+    question: str = Field(
+        ...,
+        max_length=2000,
+        description="用户自拟的原始面试题；空题由路由层按统一文案拒绝",
+    )
+    profile: ResumeProfile | None = Field(
+        None,
+        description="确认后的画像；有值时选项优先贴合简历里的项目与技术栈",
+    )
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def _strip_question(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
 
 class StreamRequest(InterviewModel):
     """POST /api/interview/stream：推进一轮面试或讲解，以 SSE 返回事件。"""
@@ -235,12 +275,17 @@ class StreamRequest(InterviewModel):
     )
     action: Action = Field(
         ...,
-        description="answer / skip / skip_followup / reanswer / teach / teach_message / return / end，决定进入哪个图节点",
+        description="answer / skip / skip_followup / reanswer / teach / teach_message / return / new_question / end，决定进入哪个图节点",
     )
     answer: str = Field(
         "", max_length=4000, description="本轮作答；action=answer 时必填"
     )
     message: str = Field(
         "", max_length=2000, description="讲解模式下的追问；action=teach_message 时使用"
+    )
+    question: str = Field(
+        "",
+        max_length=2000,
+        description="自由问答换题时的新问题；action=new_question 时必填",
     )
     provider: ProviderConfig

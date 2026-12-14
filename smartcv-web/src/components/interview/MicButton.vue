@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-import { asrClock, type AsrMode } from '@/composables/useAsrSettings'
+import { asrClock } from '@/composables/useAsrSettings'
 import IconGlyph from '@/components/IconGlyph.vue'
 
 const props = withDefaults(
@@ -9,11 +9,10 @@ const props = withDefaults(
     listening: boolean
     supported: boolean
     disabled?: boolean
-    /** DeepSeek 模式：录音已结束，正在上传识别。 */
+    /** 录音已结束，正在识别（以及文字后处理）。 */
     transcribing?: boolean
-    /** DeepSeek 模式：录音期间的声音波形，0~1。 */
+    /** 录音期间的声音波形，0~1。 */
     waveform?: number[]
-    mode?: AsrMode
     /** 已录音秒数。 */
     elapsed?: number
     maxSeconds?: number
@@ -22,7 +21,6 @@ const props = withDefaults(
     disabled: false,
     transcribing: false,
     waveform: () => [],
-    mode: 'sherpa',
     elapsed: 0,
     maxSeconds: 60,
   },
@@ -30,36 +28,27 @@ const props = withDefaults(
 
 const emit = defineEmits<{ toggle: [] }>()
 
-const deepseek = computed(() => props.mode === 'deepseek')
 const bars = computed(() =>
   props.waveform.length ? props.waveform : new Array(14).fill(0.12),
 )
 
 const label = computed(() => {
   if (props.transcribing) return '识别中…'
-  if (props.listening) {
-    return deepseek.value ? `录音中 ${asrClock(props.elapsed)}` : '正在听…'
-  }
-  return deepseek.value ? '录音识别' : '语音输入'
+  if (props.listening) return `录音中 ${asrClock(props.elapsed)}`
+  return '语音输入'
 })
 
 const title = computed(() => {
   if (!props.supported) return '当前浏览器不支持语音输入，请使用 Chrome 或 Edge'
-  if (props.transcribing) return '正在上传录音并识别'
-  if (props.listening) {
-    return deepseek.value
-      ? `再点一次结束录音并识别（最长 ${props.maxSeconds} 秒）`
-      : '再点一次结束语音输入'
-  }
-  return deepseek.value
-    ? `点击开始录音，最长 ${props.maxSeconds} 秒；结束后上传识别`
-    : '语音输入：录音会发送到语音识别服务，识别结果不保存录音'
+  if (props.transcribing) return '正在识别录音，结果返回后自动写入输入框'
+  if (props.listening) return `再点一次结束录音并识别（最长 ${props.maxSeconds} 秒）`
+  return `点击开始录音，最长 ${props.maxSeconds} 秒；结束后识别`
 })
 
 const ariaLabel = computed(() => {
   if (props.transcribing) return '正在识别语音'
-  if (props.listening) return deepseek.value ? '结束录音并识别' : '停止语音输入'
-  return deepseek.value ? '开始录音识别' : '语音输入'
+  if (props.listening) return '结束录音并识别'
+  return '语音输入'
 })
 
 function barHeight(level: number): string {
@@ -78,10 +67,9 @@ function barHeight(level: number): string {
     :title="title"
     @click="emit('toggle')"
   >
-    <span v-if="listening && deepseek" class="mic-wave" aria-hidden="true">
+    <span v-if="listening" class="mic-wave" aria-hidden="true">
       <i v-for="(level, index) in bars" :key="index" :style="{ height: barHeight(level) }"></i>
     </span>
-    <span v-else-if="listening" class="mic-dot" aria-hidden="true"></span>
     <span v-else-if="transcribing" class="mic-spin" aria-hidden="true"></span>
     <IconGlyph v-else name="mic" :size="14" />
     {{ label }}
@@ -102,14 +90,6 @@ function barHeight(level: number): string {
 }
 .mic-btn.transcribing {
   cursor: progress;
-}
-.mic-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-soft);
-  animation: mic-blink 1.3s ease-in-out infinite;
 }
 .mic-wave {
   display: inline-flex;
@@ -132,22 +112,12 @@ function barHeight(level: number): string {
   border-radius: 50%;
   animation: mic-spin 0.7s linear infinite;
 }
-@keyframes mic-blink {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.2;
-  }
-}
 @keyframes mic-spin {
   to {
     transform: rotate(360deg);
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .mic-dot,
   .mic-spin {
     animation: none;
   }

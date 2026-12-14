@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from agents.resume.interview.schemas import (
     Anchor,
+    CustomQuestionCard,
+    FollowUp,
     PackRequest,
     ProfileExtraction,
     ProjectItem,
@@ -26,6 +28,7 @@ from agents.resume.interview.tools.text import quote_in_text
 from agents.utils.resume import norm_text, resolve_refs
 
 _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_FOLLOW_LEVEL_RANK = {"L1": 0, "L2": 1, "L3": 2}
 
 # 项目至少要这么多条可追溯锚点，才值得单独出题。
 MIN_PROJECT_ANCHORS = 2
@@ -45,7 +48,7 @@ SCENARIO_THEMES = [
     ("design", "方案设计"),
 ]
 
-_LEVEL_RANK = {"精通": 3, "熟练": 2, "掌握": 1}
+_LEVEL_RANK = {"精通": 3, "熟练": 2, "了解": 1}
 
 # 考察方向只作用于项目面试；未选择方向或综合面试用 balanced，不追加提示词，也不做比例校验。
 FOCUS_LABELS = {
@@ -341,6 +344,10 @@ def group_specs(
 
     if req.scene == "scenario":
         # 排查面试固定拆成三类题型；用户只选场景，不感知分组。
+        # 以技术栈为主线，只把技术锚点作为可选证据，避免题目被项目素材带偏。
+        tech_anchors = [
+            anchor_payload(anchor) for anchor in anchors if anchor.kind == "tech"
+        ]
         return [
             {
                 "key": f"scenario:{theme_id}",
@@ -349,7 +356,7 @@ def group_specs(
                 "theme": theme_id,
                 "project": {},
                 "tech": "",
-                "anchors": [anchor_payload(anchor) for anchor in anchors],
+                "anchors": tech_anchors,
             }
             for theme_id, label in SCENARIO_THEMES
         ]
@@ -367,6 +374,34 @@ def group_specs(
         }
         for theme_id, label, focus in COMPREHENSIVE_THEMES
     ]
+
+
+def order_follow_ups(follow_ups: list[FollowUp]) -> list[FollowUp]:
+    """按 L1 → L2 → L3 稳定排序追问链。
+
+    出题模型只被要求层级配额，数组顺序并不总是按层级给出；运行时按数组顺序
+    逐条提问，不排序就会出现主问题之后直接跳到 L3。同层保持模型给出的先后。
+    """
+    return sorted(
+        follow_ups,
+        key=lambda follow: _FOLLOW_LEVEL_RANK.get(follow.level, 3),
+    )
+
+
+def custom_card(question: str, card_id: str = "c1") -> CustomQuestionCard:
+    """把用户自拟的面试题做成一题卡。
+
+    自由问答不跑出题模型，也没有预设追问链与露馅信号：评估、讲解与示例回答
+    都会用画像和本轮回答现算，为什么值得追问由面试官按回答临场决定。
+    换题时会追加新卡，`card_id` 让同一场会话里的多个话题各自成卡。
+    """
+    return CustomQuestionCard(
+        id=card_id,
+        dimension="implementation",
+        priority="high",
+        main_question=question.strip(),
+        intent="候选人自拟的面试题；结合简历画像核对回答中的事实、细节与取舍",
+    )
 
 
 def prepare_cards(
@@ -421,7 +456,7 @@ def prepare_cards(
                     update={"question": question, "reference_answer": ReferenceAnswer()}
                 )
             )
-        card.follow_ups = follow_ups
+        card.follow_ups = order_follow_ups(follow_ups)
 
         card.leak_signals = [
             text.strip() for text in card.leak_signals if text and text.strip()

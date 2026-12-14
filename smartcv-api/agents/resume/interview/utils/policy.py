@@ -1,10 +1,10 @@
-"""面试的确定性策略：场景校验、追问轮次、动态配额、状态视图。
+"""面试的确定性策略：场景校验、追问链推进、动态追问、状态视图。
 
-模型只给候选决策，是否采纳由这里决定。规则出处见 SDD 5.7：
+模型只给候选决策，是否采纳由这里决定：
 
-  - 单锚点最多追问 3 轮；
-  - 单场动态问题最多 5 条，且必须有触发原因与关联锚点；
-  - 当前卡考察点已覆盖 / 连续两次答非所问 → 下一题；
+  - 预设追问链按题包顺序全部问完，不按轮数截断；
+  - 单场动态问题最多 5 条，不占用预设链；缺省的触发原因 / 锚点按当前卡回填；
+  - 连续两次答非所问 → 下一题；
   - `end` 只在没有剩余卡片时生效，用户主动结束走 action=end。
 """
 
@@ -29,7 +29,6 @@ from agents.resume.interview.schemas import (
 )
 from agents.resume.interview.tools.pack import first_pending
 
-MAX_FOLLOWUPS_PER_CARD = 3
 MAX_DYNAMIC_PER_INTERVIEW = 5
 DYNAMIC_REASONS = ("new_anchor", "contradiction", "metric_anomaly", "shallow")
 
@@ -72,6 +71,16 @@ def validate_mode(req: PackRequest) -> None:
         return
 
     raise PolicyError("出题场景只能是项目面试、综合面试或排查面试")
+
+
+def validate_custom_question(question: str) -> str:
+    """自由问答只校验题目本身；没有题包，也没有项目 / 锚点引用。"""
+    text = (question or "").strip()
+    if not text:
+        raise PolicyError("请输入要练习的面试问题")
+    if len(text) > 2000:
+        raise PolicyError("面试问题太长，请精简到 2000 字以内")
+    return text
 
 
 def validate_thread(req: ThreadRequest) -> None:
@@ -118,6 +127,7 @@ def validate_action(action: str, phase: str) -> None:
         "teach",
         "teach_message",
         "return",
+        "new_question",
         "end",
     ):
         raise PolicyError("未知的 action")
@@ -166,25 +176,39 @@ def resolve_turn(
     *,
     remaining_cards: int,
     anchors: list[Anchor],
+    custom: bool = False,
 ) -> TurnPlan:
-    """把面试官的结构化输出收敛成一个确定的下一步。"""
+    """把面试官的结构化输出收敛成一个确定的下一步。
+
+    预设追问链是确定的：生成了几条就按题包顺序问完，不按轮数、也不按模型的
+    换题决策截断。模型只在预设链问完后决定是否补一条动态追问，或进入下一题。
+
+    自由问答（custom）走另一条规则：只要模型给了下一问就继续追问，不设上限，
+    也不让模型自动换题或结束——换题与结束由用户主动触发。
+    """
     leaks = [text.strip() for text in turn.leaks if text and text.strip()]
     feedback = (turn.feedback or "").strip()
     off_topic = bool(turn.off_topic)
 
-    used = int((state.get("followup_used") or {}).get(card.id, 0))
     asked = set(state.get("asked_followups") or [])
     dynamic_count = int(state.get("dynamic_count") or 0)
     consecutive = int(state.get("consecutive_off_topic") or 0)
     consecutive = consecutive + 1 if off_topic else 0
 
-    can_follow = used < MAX_FOLLOWUPS_PER_CARD and not turn.coverage_complete and consecutive < 2
     remaining_presets = [f for f in card.follow_ups if f.id not in asked]
     anchor_ids = {a.id for a in anchors}
+    # 锚点和触发原因都是追溯用的元数据，不是追问成立的前提；模型经常只写问题、
+    # 把这两个字段留空，这里按当前卡锚点与最宽泛的原因回填，避免有效追问被丢掉。
+    dynamic_anchor = (
+        turn.dynamic_anchor_id
+        if turn.dynamic_anchor_id in anchor_ids
+        else (card.anchor_id if card.anchor_id in anchor_ids else "")
+    )
+    dynamic_reason = (
+        turn.dynamic_reason if turn.dynamic_reason in DYNAMIC_REASONS else "shallow"
+    )
     dynamic_ok = (
         bool((turn.dynamic_question or "").strip())
-        and turn.dynamic_reason in DYNAMIC_REASONS
-        and (turn.dynamic_anchor_id in anchor_ids)
         and dynamic_count < MAX_DYNAMIC_PER_INTERVIEW
     )
 
@@ -198,34 +222,40 @@ def resolve_turn(
         consecutive_off_topic=consecutive,
     )
 
-    if not can_follow:
-        chosen = None
-    elif turn.decision == "next_card":
-        chosen = None
-    elif turn.decision == "end":
-        chosen = None
-    elif turn.decision == "follow_up":
-        chosen = next(
-            (f for f in remaining_presets if f.id == turn.followup_id), None
-        )
-        if chosen is None and remaining_presets:
-            chosen = remaining_presets[0]
-    else:
-        chosen = None
+    # 自由问答没有预设链，也没有「换题 / 结束」的自动决策：只要本轮给了下一问
+    # 就继续追问，不设上限；模型没给时保持当前题，由用户重答、换题或结束。
+    if custom:
+        text = (turn.dynamic_question or "").strip()
+        if text:
+            plan.kind = "dynamic"
+            plan.question = text
+            plan.level = (
+                turn.dynamic_level
+                if turn.dynamic_level in ("L1", "L2", "L3")
+                else "L2"
+            )
+            plan.dynamic_reason = dynamic_reason
+            plan.dynamic_anchor_id = dynamic_anchor
+        return plan
 
-    if chosen is not None:
+    # 预设追问不挑、不截断：还有没问过的就按题包顺序继续问。
+    # 唯一的提前结束条件是连续两次答非所问，避免在无效回答上继续消耗。
+    if remaining_presets and consecutive < 2:
+        chosen = remaining_presets[0]
         plan.kind = "followup"
         plan.question = chosen.question
         plan.level = chosen.level
         plan.followup_id = chosen.id
         return plan
 
-    if turn.decision == "follow_up" and can_follow and not remaining_presets and dynamic_ok:
+    # 预设链问完（或已判定答非所问）后，动态追问才是可选补充；
+    # 它单独计数，不占用、也不依赖预设追问链。
+    if not remaining_presets and dynamic_ok and turn.decision == "follow_up":
         plan.kind = "dynamic"
         plan.question = turn.dynamic_question.strip()
         plan.level = turn.dynamic_level if turn.dynamic_level in ("L1", "L2", "L3") else "L2"
-        plan.dynamic_reason = turn.dynamic_reason
-        plan.dynamic_anchor_id = turn.dynamic_anchor_id
+        plan.dynamic_reason = dynamic_reason
+        plan.dynamic_anchor_id = dynamic_anchor
         return plan
 
     if turn.decision == "end" and remaining_cards <= 0:
@@ -329,6 +359,7 @@ def state_view(state: dict) -> InterviewStateView:
         current_card_id=state.get("current_card_id") or "",
         current_question=state.get("current_question") or "",
         current_level=(state.get("current_level") or None),  # type: ignore[arg-type]
+        current_is_dynamic=bool(state.get("current_is_dynamic")),
         index=index,
         total=total,
         dynamic_count=int(state.get("dynamic_count") or 0),
@@ -391,6 +422,7 @@ def pick_project_name(profile: ResumeProfile, project_id: str) -> str:
 __all__ = [
     "PolicyError",
     "validate_mode",
+    "validate_custom_question",
     "validate_thread",
     "validate_action",
     "first_card",

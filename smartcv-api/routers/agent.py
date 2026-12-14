@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -14,6 +15,9 @@ from agents.resume.grammar.agent import run_grammar_agent
 from agents.resume.optimize.graph import run_chat_stream
 from agents.resume.optimize.utils.task import create_chat_task, get_chat_task
 from agents.single.agent import run_analyze_agent, run_polish_agent
+from agents.single.transcript import run_transcript_postprocess
+from agents.utils.choose_llm import choose_llm
+from agents.utils.usage import collect_usage
 from routers.deps import get_agent_session
 from schemas.provider import ProviderConfig
 from schemas.response import error, ok
@@ -52,6 +56,62 @@ class ChatRequest(BaseModel):
 class GrammarRequest(BaseModel):
     resume: list[Section]
     provider: ProviderConfig
+
+
+class TranscriptRequest(BaseModel):
+    """语音识别文字后处理：text 是识别结果，prompt 是前端保存的纠错提示词。"""
+
+    text: str = Field(min_length=1, max_length=20_000)
+    prompt: str = Field(default="", max_length=20_000)
+    provider: ProviderConfig
+
+
+class ProviderTestRequest(BaseModel):
+    """模型连通性测试：一次可带多套配置。当前界面逐个测试，也支持批量。"""
+
+    configs: list[ProviderConfig] = Field(min_length=1, max_length=10)
+
+
+@router.post("/provider/test")
+async def provider_test(req: ProviderTestRequest):
+    """向模型发送「你好」，返回回复内容与响应耗时。
+
+    单套配置失败不影响其余配置：每个结果都带 ok / error，前端按顺序取用。
+    """
+
+    async def probe(config: ProviderConfig) -> dict:
+        started = time.perf_counter()
+        try:
+            # 不传 temperature、也不带 thinking 等扩展字段：部分推理模型/中转站
+            # 不接受这些参数，连通性测试保持最小请求。
+            llm = choose_llm(config, timeout=30, max_retries=0, minimal=True)
+            message = await llm.ainvoke("你好")
+            content = message.content
+            if isinstance(content, list):
+                content = "".join(
+                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    for part in content
+                )
+            reply = str(content).strip()
+            return {
+                "ok": True,
+                "model": config.model,
+                "reply": reply,
+                "latencyMs": round((time.perf_counter() - started) * 1000),
+                "error": "",
+            }
+        except Exception as e:
+            logger.warning("模型连通性测试失败（%s）：%s", config.model, e)
+            return {
+                "ok": False,
+                "model": config.model,
+                "reply": "",
+                "latencyMs": round((time.perf_counter() - started) * 1000),
+                "error": str(e) or e.__class__.__name__,
+            }
+
+    results = await asyncio.gather(*(probe(config) for config in req.configs))
+    return ok({"results": results})
 
 
 class ChatAnswerItem(BaseModel):
@@ -134,6 +194,30 @@ async def grammar(
         logger.exception("全文纠错失败")
         return JSONResponse(status_code=500, content=error(500, f"全文纠错失败：{e}"))
     return ok(result)
+
+
+@router.post("/asr/postprocess")
+async def asr_postprocess(
+    req: TranscriptRequest,
+    session_id: str | None = Depends(get_agent_session),
+):
+    """语音识别文字后处理：按前端提示词纠错，返回新的文字。
+
+    无状态、不写会话历史；失败时返回 5xx，前端回退到原始识别文字。
+    """
+    try:
+        with collect_usage() as meter:
+            text = await asyncio.to_thread(
+                run_transcript_postprocess,
+                req.provider,
+                req.text,
+                req.prompt,
+                session_id,
+            )
+    except Exception as e:
+        logger.exception("语音识别文字后处理失败")
+        return JSONResponse(status_code=500, content=error(500, f"文字后处理失败：{e}"))
+    return ok({"text": text, "usage": meter.snapshot()})
 
 
 def _market_prompt_rank(path: Path) -> tuple[int, str]:

@@ -8,6 +8,7 @@
       skip_followup        → 只跳过当前追问  → 同卡下一条 / 下一题 / finish
       teach / teach_message→ teacher 节点   → END
       return               → 返回原问题     → END
+      new_question         → 自由问答换题   → END
       end                  → finish         → END
 
 每个 action 只执行一个节点再落盘；节点内不拼全量历史，只带当前卡与最近记录。
@@ -32,6 +33,7 @@ from agents.resume.interview import (
 )
 from agents.resume.interview.schemas import (
     Anchor,
+    CustomQuestionCard,
     InterviewState,
     InterviewStateView,
     QuestionCard,
@@ -39,7 +41,11 @@ from agents.resume.interview.schemas import (
     SampleAnswer,
     SampleAnswerRequest,
 )
-from agents.resume.interview.tools.pack import first_pending
+from agents.resume.interview.tools.pack import (
+    custom_card,
+    first_pending,
+    order_follow_ups,
+)
 from agents.resume.interview.utils import policy
 from agents.resume.marker.utils.runner import safe_writer
 from agents.utils.checkpointer import get_checkpointer
@@ -56,6 +62,7 @@ _ACTIONS = (
     "teach",
     "teach_message",
     "return",
+    "new_question",
     "end",
     "usage",
 )
@@ -80,11 +87,27 @@ def _card_dict(state: dict, card_id: str) -> dict | None:
     return next((card for card in _cards(state) if card.get("id") == card_id), None)
 
 
+def _parse_card(card: dict) -> QuestionCard:
+    """读检查点里的题卡。
+
+    自由问答的单题卡没有预设追问链与露馅信号，不满足出题卡的字段下限；
+    出题卡已在 `/pack` 阶段校验过，这里只做读取，不放宽写入约束。
+    """
+    try:
+        return QuestionCard.model_validate(card)
+    except ValueError:
+        return CustomQuestionCard.model_validate(card)
+
+
 def _current_card(state: dict) -> QuestionCard:
     card = _card_dict(state, state.get("current_card_id") or "")
     if card is None:
         raise RuntimeError("当前问题卡不存在，面试状态可能已损坏")
-    return QuestionCard.model_validate(card)
+    model = _parse_card(card)
+    # 旧题包可能没按层级排；运行时统一校正，保证 L1 → L2 → L3 推进。
+    return model.model_copy(
+        update={"follow_ups": order_follow_ups(model.follow_ups)}
+    )
 
 
 def _anchors(state: dict) -> list[Anchor]:
@@ -144,10 +167,47 @@ def _emit(writer, event: dict) -> None:
     writer(event)
 
 
+def _rewind_followups(
+    state: dict, card: QuestionCard, records: list[dict], target: int
+) -> dict:
+    """把这张卡的追问链退回到目标题刚被问出时的状态。
+
+    重答一道已经答过的题时，它之后问出的追问都属于「还没发生的未来」，重新回答
+    后应该按原来的顺序再问一遍。这里只回退预设追问的已问列表与计数。
+    """
+    chain = [follow.id for follow in card.follow_ups if follow.id]
+    if not chain:
+        return {}
+
+    before = records[: target + 1]
+    asked_questions = {
+        item.get("question")
+        for item in before
+        if item.get("card_id") == card.id and item.get("question")
+    }
+    keep = {
+        follow.id
+        for follow in card.follow_ups
+        if follow.id and follow.question in asked_questions
+    }
+    asked = [
+        follow_id
+        for follow_id in (state.get("asked_followups") or [])
+        if follow_id not in chain or follow_id in keep
+    ]
+    # 计数只反映预设追问；动态追问单独统计，不算进这里。
+    followup_used = dict(state.get("followup_used") or {})
+    if keep:
+        followup_used[card.id] = len(keep)
+    else:
+        followup_used.pop(card.id, None)
+    return {"asked_followups": asked, "followup_used": followup_used}
+
+
 def _advance_after_skip(w, state: dict, update: dict) -> dict:
     """跳过记录写好后推进到下一张未答卡；没有下一张就准备收尾。"""
     next_card = first_pending(
-        [QuestionCard.model_validate(item) for item in _cards(state)],
+        [_parse_card(item) for item in _cards(state)],
         set(update.get("done_card_ids") or []),
     )
     if next_card is None:
@@ -250,6 +310,7 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
             state,
             remaining_cards=remaining,
             anchors=_anchors(state),
+            custom=bool(state.get("custom_mode")),
         )
 
         if state.get("reanswer_pending"):
@@ -297,17 +358,16 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
         }
 
         if plan.kind in ("followup", "dynamic"):
-            used = int((state.get("followup_used") or {}).get(card.id, 0)) + 1
-            followup_used = dict(state.get("followup_used") or {})
-            followup_used[card.id] = used
             update.update(
-                followup_used=followup_used,
                 current_question=plan.question,
                 current_level=plan.level,
                 current_is_dynamic=plan.kind == "dynamic",
                 current_followup_id=plan.followup_id,
             )
             if plan.kind == "followup":
+                followup_used = dict(state.get("followup_used") or {})
+                followup_used[card.id] = int(followup_used.get(card.id, 0)) + 1
+                update["followup_used"] = followup_used
                 update["asked_followups"] = [
                     *(state.get("asked_followups") or []),
                     plan.followup_id,
@@ -344,21 +404,26 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
             update["consecutive_off_topic"] = 0
             update["reanswer_pending"] = False
             next_card = first_pending(
-                [QuestionCard.model_validate(item) for item in _cards(state)],
+                [_parse_card(item) for item in _cards(state)],
                 set(update["done_card_ids"]),
             )
 
             if plan.kind == "end" or next_card is None:
-                update.update(
-                    finish_pending=True,
-                    finished_reason="all_done",
-                    current_card_id="",
-                    current_question="",
-                    current_level="",
-                    current_is_dynamic=False,
-                    current_followup_id="",
-                )
-                _emit(w, _state_event({**state, **update}))
+                if state.get("custom_mode"):
+                    # 自由问答只有一道自拟题：答完不自动收场，保留当前题目、
+                    # 评价、讲解与示例回答入口，由用户主动结束后再生成复盘。
+                    _emit(w, _state_event({**state, **update}))
+                else:
+                    update.update(
+                        finish_pending=True,
+                        finished_reason="all_done",
+                        current_card_id="",
+                        current_question="",
+                        current_level="",
+                        current_is_dynamic=False,
+                        current_followup_id="",
+                    )
+                    _emit(w, _state_event({**state, **update}))
             else:
                 update.update(
                     current_card_id=next_card.id,
@@ -614,16 +679,23 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
         """回到最近一次作答的题目，允许用新的回答重答。
 
         不消耗模型；只把当前题指针拨回上一轮记录，下一轮 answer 会按
-        `reanswer_pending` 记作 reanswer。已完成的卡不会重复计入进度。
+        `reanswer_pending` 记作 reanswer。已完成的卡不会重复计入进度，
+        目标题之后才问出的追问也会一并退回，重新回答后可以再问一遍。
         """
         w = writer()
         records = list(state.get("records") or [])
-        record = next(
-            (item for item in reversed(records) if not item.get("skipped")), None
+        target = next(
+            (
+                index
+                for index in range(len(records) - 1, -1, -1)
+                if not records[index].get("skipped")
+            ),
+            None,
         )
-        if record is None:
+        if target is None:
             _emit(w, {"type": "error", "message": "还没有可以重答的题目", "fatal": False})
             return {}
+        record = records[target]
 
         card_id = record.get("card_id") or ""
         card_data = _card_dict(state, card_id)
@@ -634,7 +706,7 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
             )
             return {}
 
-        card = QuestionCard.model_validate(card_data)
+        card = _parse_card(card_data)
         question = record.get("question") or card.main_question
         level = record.get("level") or ""
         followup_id = next(
@@ -646,6 +718,7 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
         )
 
         update = {
+            **_rewind_followups(state, card, records, target),
             "phase": "interviewing",
             "current_card_id": card.id,
             "current_question": question,
@@ -701,6 +774,60 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
                 resumed=True,
             ),
         )
+        _emit(w, _state_event(merged))
+        return update
+
+    async def new_question_node(state: dict) -> dict:
+        """自由问答换题：把新问题追加成一张题卡，立即回到作答。
+
+        旧卡保持不动，已答记录与讲解历史都留在检查点里；新卡接在题包末尾，
+        `current_*` 指向它，进度、复盘与「上一题」重答都按多张卡正常工作。
+        只有自定义问题才会换题，题包面试不允许临场插入无关题目。
+        """
+        w = writer()
+        if not state.get("custom_mode"):
+            _emit(w, {"type": "error", "message": "只有自由问答可以换题", "fatal": False})
+            return {}
+
+        text = (state.get("question") or "").strip()
+        if not text:
+            _emit(w, {"type": "error", "message": "请输入新的面试问题", "fatal": False})
+            return {}
+
+        events = copy.deepcopy(state.get("teaching_events") or [])
+        if state.get("phase") == "teaching":
+            policy.close_teaching(events, "returned")
+            _emit(w, {"type": "teaching.closed", "outcome": "returned"})
+
+        cards = copy.deepcopy(state.get("cards") or [])
+        card = custom_card(text, card_id=f"c{len(cards) + 1}")
+        cards.append(card.model_dump())
+
+        done = list(state.get("done_card_ids") or [])
+        previous = state.get("current_card_id") or ""
+        if previous and previous not in done:
+            done.append(previous)
+
+        update = {
+            "cards": cards,
+            "done_card_ids": done,
+            "phase": "interviewing",
+            "teaching_events": events,
+            "current_card_id": card.id,
+            "current_question": card.main_question,
+            "current_level": "",
+            "current_is_dynamic": False,
+            "current_followup_id": "",
+            "consecutive_off_topic": 0,
+            "reanswer_pending": False,
+            "progress_digest": [],
+            "action": "",
+            "answer": "",
+            "message": "",
+            "question": "",
+        }
+        merged = {**state, **update}
+        _emit(w, _question_event(merged, card, card.main_question, ""))
         _emit(w, _state_event(merged))
         return update
 
@@ -771,6 +898,7 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
     # teach          开始讲解：写入首条用户消息并让教练回复
     # teach_message  讲解模式内继续追问，教练基于已有对话回复
     # return         结束讲解，回到同一道题重答（下一轮记作 reanswer）
+    # new_question   自由问答换题：追加新题卡并指向它，不调用模型
     # end            用户主动结束：关闭未结束的讲解会话，准备收尾
     # finish         汇总记录并写入 finished 状态
     # usage          内部动作：只累计 token，不推进面试
@@ -781,6 +909,7 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
     graph.add_node("teach", teach_node)
     graph.add_node("teach_message", teach_message_node)
     graph.add_node("return", return_node)
+    graph.add_node("new_question", new_question_node)
     graph.add_node("end", end_node)
     graph.add_node("finish", finish_node)
     graph.add_node("usage", usage_node)
@@ -809,6 +938,7 @@ def _build_graph(provider: ProviderConfig | None, usage_delta: dict | None = Non
     graph.add_edge("teach", END)
     graph.add_edge("teach_message", END)
     graph.add_edge("return", END)
+    graph.add_edge("new_question", END)
     graph.add_edge("usage", END)
     # 结束请求先清理讲解会话，再统一进 finish 生成复盘并置为 finished。
     graph.add_edge("end", "finish")
@@ -890,7 +1020,7 @@ async def sample_answer(
     if record is None or card_data is None:
         raise SampleAnswerNotFound("找不到这一轮的作答记录，请刷新后重试")
 
-    card = QuestionCard.model_validate(card_data)
+    card = _parse_card(card_data)
     req = SampleAnswerRequest(
         profile=ResumeProfile.model_validate(values.get("profile") or {}),
         anchors=[Anchor.model_validate(item) for item in values.get("anchors") or []],
@@ -943,8 +1073,23 @@ async def create_thread(
     profile: ResumeProfile,
     anchors: list[Anchor],
     cards: list[QuestionCard],
+    custom_question: str = "",
 ) -> None:
-    """出题后写入首张卡与只读上下文，不额外跑模型。"""
+    """题包或自拟问题写入首张卡与只读上下文，不额外跑模型。
+
+    传了 `custom_question` 时忽略 `cards`，把用户输入的题目做成一题卡并标记
+    `custom_mode`；答完一题后不自动收场，其余流程与题包面试一致。
+    """
+    if custom_question:
+        scene = "custom"
+        cards = [custom_card(custom_question)]
+        custom_mode = True
+    else:
+        custom_mode = False
+        cards = [
+            card.model_copy(update={"follow_ups": order_follow_ups(card.follow_ups)})
+            for card in cards
+        ]
     first = policy.first_card(cards)
     if first is None:
         raise RuntimeError("题目为空，无法开始面试")
@@ -959,6 +1104,7 @@ async def create_thread(
         "profile": profile.model_dump(),
         "anchors": [anchor.model_dump() for anchor in anchors],
         "cards": [card.model_dump() for card in cards],
+        "custom_mode": custom_mode,
         "phase": "interviewing",
         "current_card_id": first.id,
         "current_question": first.main_question,
@@ -982,6 +1128,7 @@ async def create_thread(
         "action": "",
         "answer": "",
         "message": "",
+        "question": "",
     }
     graph = _build_graph(None)
     await graph.aupdate_state(_config(thread_id), initial, as_node=START)
@@ -994,6 +1141,7 @@ async def stream_interview(
     action: str,
     answer: str,
     message: str,
+    question: str = "",
     owner_session: str | None,
     emit: Callable[[dict], Awaitable[None]],
 ) -> None:
@@ -1025,7 +1173,12 @@ async def stream_interview(
     started = time.perf_counter()
     with collect_usage() as meter:
         async for mode, chunk in graph.astream(
-            {"action": action, "answer": answer, "message": message},
+            {
+                "action": action,
+                "answer": answer,
+                "message": message,
+                "question": question,
+            },
             stream_mode=["updates", "custom"],
             config=config,
         ):

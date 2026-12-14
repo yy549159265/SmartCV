@@ -6,7 +6,7 @@
 
 import { nextTick, ref, watch } from 'vue'
 
-import type { FollowLevel, QuestionCard, TeachingTurn } from '@/api/interview'
+import type { FollowLevel, QuestionCard, TeachingTurn, TokenUsage } from '@/api/interview'
 import { asrClock } from '@/composables/useAsrSettings'
 import { useSpeechDictation } from '@/composables/useSpeechDictation'
 import { LEVEL_LABEL, dimensionLabel } from '@/utils/interview'
@@ -14,19 +14,26 @@ import { renderMarkdown } from '@/utils/markdown'
 import IconGlyph from '@/components/IconGlyph.vue'
 import MicButton from '@/components/interview/MicButton.vue'
 
-const props = defineProps<{
-  card: QuestionCard | null
-  question: string
-  level: FollowLevel | ''
-  turns: TeachingTurn[]
-  stream: string
-  streaming: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    card: QuestionCard | null
+    question: string
+    level: FollowLevel | ''
+    turns: TeachingTurn[]
+    stream: string
+    streaming: boolean
+    /** 自由问答没有「跳过本题」的概念，换题与结束由用户主动触发。 */
+    skippable?: boolean
+  }>(),
+  { skippable: true },
+)
 
 const emit = defineEmits<{
   send: [text: string]
   return: []
   skip: []
+  /** 语音文字后处理消耗的 token，交给房间累计到第 5 步用量。 */
+  usage: [usage: TokenUsage]
 }>()
 
 const draft = ref('')
@@ -35,14 +42,13 @@ const {
   isSupported: micSupported,
   isListening: micListening,
   isTranscribing: micTranscribing,
-  mode: micMode,
   waveform: micWaveform,
   elapsed: micElapsed,
   maxSeconds: micMaxSeconds,
   toggle: toggleMic,
   stop: stopMic,
   cancel: cancelMic,
-} = useSpeechDictation(draft)
+} = useSpeechDictation(draft, (usage) => emit('usage', usage))
 
 watch(
   () => [props.turns.length, props.stream],
@@ -126,7 +132,6 @@ function onKeydown(event: KeyboardEvent) {
             :disabled="streaming"
             :transcribing="micTranscribing"
             :waveform="micWaveform"
-            :mode="micMode"
             :elapsed="micElapsed"
             :max-seconds="micMaxSeconds"
             @toggle="toggleMic"
@@ -134,11 +139,9 @@ function onKeydown(event: KeyboardEvent) {
           <span class="composer-hint">
             {{
               micListening
-                ? micMode === 'deepseek'
-                  ? `录音中 ${asrClock(micElapsed)} / ${asrClock(micMaxSeconds)}，再点一次结束并识别`
-                  : '正在听写，说完再点一次麦克风停止'
+                ? `录音中 ${asrClock(micElapsed)} / ${asrClock(micMaxSeconds)}，再点一次结束并识别`
                 : micTranscribing
-                  ? '正在上传录音并识别…'
+                  ? '正在识别语音…'
                   : 'Ctrl / ⌘ + Enter 发送'
             }}
           </span>
@@ -155,7 +158,13 @@ function onKeydown(event: KeyboardEvent) {
     </div>
 
     <footer class="teach-actions">
-      <button class="btn ghost" type="button" :disabled="streaming" @click="emit('skip')">
+      <button
+        v-if="skippable"
+        class="btn ghost"
+        type="button"
+        :disabled="streaming"
+        @click="emit('skip')"
+      >
         跳过本题
       </button>
       <button class="btn" type="button" :disabled="streaming" @click="emit('return')">

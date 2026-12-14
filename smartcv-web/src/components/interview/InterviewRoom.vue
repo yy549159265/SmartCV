@@ -2,13 +2,13 @@
 /** 对话面试房间：当前问题、作答、反馈、讲解模式与结束复盘。 */
 
 import { computed, h, nextTick, ref, watch } from 'vue'
-import { NButton, NSpace } from 'naive-ui'
+import { NButton, NModal, NSpace } from 'naive-ui'
 
 import type { InterviewSummary } from '@/api/interview'
 import { asrClock } from '@/composables/useAsrSettings'
 import { useSpeechDictation } from '@/composables/useSpeechDictation'
 import { useInterviewStore } from '@/stores/interview'
-import { dialog } from '@/utils/feedback'
+import { dialog, message } from '@/utils/feedback'
 import {
   FINISH_LABEL,
   LEVEL_LABEL,
@@ -31,20 +31,23 @@ const {
   isSupported: micSupported,
   isListening: micListening,
   isTranscribing: micTranscribing,
-  mode: micMode,
   waveform: micWaveform,
   elapsed: micElapsed,
   maxSeconds: micMaxSeconds,
   toggle: toggleMic,
   stop: stopMic,
   cancel: cancelMic,
-} = useSpeechDictation(answer)
+} = useSpeechDictation(answer, (usage) => {
+  void store.addRoomUsage(usage)
+})
 
 const question = computed(() => store.question)
 const card = computed(() => store.currentCard)
 const isFollowup = computed(
   () => Boolean(question.value && question.value.text !== question.value.mainQuestion),
 )
+/** 自由问答：题目由用户自拟，答完继续动态追问，换题与结束都由用户决定。 */
+const isCustom = computed(() => store.serverState?.scene === 'custom')
 
 const projectName = computed(() => {
   const projectId = question.value?.projectId
@@ -207,6 +210,41 @@ function confirmEnd() {
   })
 }
 
+/** 自由问答换题：新题追加成一张卡，旧题的作答与讲评都留在复盘里。 */
+const changeOpen = ref(false)
+const changeDraft = ref('')
+const changeInput = ref<HTMLTextAreaElement | null>(null)
+
+function focusChangeInput() {
+  changeInput.value?.focus()
+}
+
+function confirmChangeQuestion() {
+  if (store.streaming) return
+  changeDraft.value = ''
+  store.questionOptions = []
+  changeOpen.value = true
+}
+
+/** 换题弹窗里也能先把题目改写一遍，选中后再开始作答。 */
+async function optimizeChange() {
+  const text = changeDraft.value.trim()
+  if (!text || store.optimizingQuestion) return
+  await store.optimizeCustomQuestion(text)
+}
+
+function submitChange() {
+  if (store.streaming) return
+  const text = changeDraft.value.trim()
+  if (!text) {
+    message.warning('请输入新的面试问题')
+    return
+  }
+  cancelMic()
+  changeOpen.value = false
+  void store.changeQuestion(text)
+}
+
 function answerText(value: string): string {
   return value || '（未作答）'
 }
@@ -294,20 +332,33 @@ function answerText(value: string): string {
           <span v-if="store.serverState?.followDepth === 'deep'" class="scene-chip deep">
             深度追问
           </span>
-          <span class="progress-text">
-            第 {{ question.index }} / {{ question.total }} 题
-          </span>
-          <span class="dot">·</span>
-          <span class="dim">{{ dimensionLabel(question.dimension) }}</span>
+          <template v-if="!isCustom">
+            <span class="progress-text">
+              第 {{ question.index }} / {{ question.total }} 题
+            </span>
+            <span class="dot">·</span>
+            <span class="dim">{{ dimensionLabel(question.dimension) }}</span>
+          </template>
           <span v-if="projectName" class="dot">·</span>
           <span v-if="projectName" class="project">{{ projectName }}</span>
         </div>
-        <button class="end-btn" type="button" :disabled="store.streaming" @click="confirmEnd">
-          结束面试
-        </button>
+        <div class="head-actions">
+          <button
+            v-if="isCustom"
+            class="end-btn"
+            type="button"
+            :disabled="store.streaming"
+            @click="confirmChangeQuestion"
+          >
+            换题
+          </button>
+          <button class="end-btn" type="button" :disabled="store.streaming" @click="confirmEnd">
+            结束面试
+          </button>
+        </div>
       </header>
 
-      <div class="progress-track" aria-hidden="true">
+      <div v-if="!isCustom" class="progress-track" aria-hidden="true">
         <span class="progress-fill" :style="{ width: `${progressPercent}%` }"></span>
       </div>
 
@@ -322,7 +373,9 @@ function answerText(value: string): string {
           </span>
           <span v-else class="q-tag">主问题</span>
           <span v-if="question.dynamic" class="q-tag dynamic">动态追问</span>
-          <span class="q-tag muted">{{ PRIORITY_LABEL[card?.priority ?? 'medium'] }}</span>
+          <span v-if="!isCustom" class="q-tag muted">
+            {{ PRIORITY_LABEL[card?.priority ?? 'medium'] }}
+          </span>
         </div>
         <p v-if="isFollowup" class="q-main">{{ question.mainQuestion }}</p>
         <p class="q-text">{{ question.text }}</p>
@@ -345,12 +398,14 @@ function answerText(value: string): string {
         :turns="store.teachingTurns"
         :stream="store.teachingStream"
         :streaming="store.streaming"
+        :skippable="!isCustom"
         @send="(text) => store.teachMessage(text)"
+        @usage="(usage) => store.addRoomUsage(usage)"
         @return="store.returnToInterview()"
         @skip="confirmSkip"
       />
 
-      <!-- 作答模式 -->
+      <!-- 作答模式：自由问答答完后继续给下一问，作答区始终保留 -->
       <template v-else>
         <div class="composer">
           <textarea
@@ -371,7 +426,6 @@ function answerText(value: string): string {
                 :disabled="store.streaming"
                 :transcribing="micTranscribing"
                 :waveform="micWaveform"
-                :mode="micMode"
                 :elapsed="micElapsed"
                 :max-seconds="micMaxSeconds"
                 @toggle="toggleMic"
@@ -379,17 +433,21 @@ function answerText(value: string): string {
               <span class="composer-hint">
                 {{
                   micListening
-                    ? micMode === 'deepseek'
-                      ? `录音中 ${asrClock(micElapsed)} / ${asrClock(micMaxSeconds)}，再点一次结束并识别`
-                      : '正在听写，说完再点一次麦克风停止'
+                    ? `录音中 ${asrClock(micElapsed)} / ${asrClock(micMaxSeconds)}，再点一次结束并识别`
                     : micTranscribing
-                      ? '正在上传录音并识别…'
+                      ? '正在识别语音…'
                       : store.statusText || (store.streaming ? '正在处理…' : 'Ctrl / ⌘ + Enter 提交')
                 }}
               </span>
             </div>
             <div class="composer-actions">
-              <button class="btn ghost" type="button" :disabled="store.streaming" @click="confirmSkip">
+              <button
+                v-if="!isCustom"
+                class="btn ghost"
+                type="button"
+                :disabled="store.streaming"
+                @click="confirmSkip"
+              >
                 跳过本题
               </button>
               <button class="btn ghost" type="button" :disabled="store.streaming" @click="askTeach">
@@ -427,6 +485,75 @@ function answerText(value: string): string {
     </template>
 
     <p v-else class="room-empty">当前没有待作答的问题。</p>
+
+    <NModal
+      v-model:show="changeOpen"
+      preset="card"
+      title="换一道题？"
+      class="change-modal"
+      :style="{ width: 'min(680px, 92vw)' }"
+      :mask-closable="!store.streaming"
+      :close-on-esc="!store.streaming"
+      @after-enter="focusChangeInput"
+    >
+      <div class="change-body">
+        <div class="change-head">
+          <span class="change-label">新的面试问题</span>
+          <span class="change-count">{{ changeDraft.length }} / 2000</span>
+          <button
+            class="optimize-btn"
+            type="button"
+            :disabled="store.optimizingQuestion || store.streaming || !changeDraft.trim()"
+            @click="optimizeChange"
+          >
+            <IconGlyph name="sparkles" :size="14" />
+            {{ store.optimizingQuestion ? '正在优化…' : 'AI 优化题目' }}
+          </button>
+        </div>
+        <textarea
+          ref="changeInput"
+          v-model="changeDraft"
+          class="change-input"
+          rows="4"
+          maxlength="2000"
+          placeholder="输入新的面试问题"
+          :disabled="store.optimizingQuestion"
+          @beforeinput="stopMic"
+        ></textarea>
+        <div
+          v-if="store.questionOptions.length"
+          class="suggest-grid"
+          role="group"
+          aria-label="优化后的问法"
+        >
+          <button
+            v-for="(option, index) in store.questionOptions"
+            :key="index"
+            type="button"
+            class="suggest-item"
+            :class="{ on: changeDraft === option.question }"
+            :aria-pressed="changeDraft === option.question"
+            @click="changeDraft = option.question"
+          >
+            <span class="suggest-angle">{{ option.angle || `问法 ${index + 1}` }}</span>
+            <span class="suggest-question">{{ option.question }}</span>
+          </button>
+        </div>
+      </div>
+      <template #footer>
+        <div class="change-actions">
+          <button class="btn" type="button" @click="changeOpen = false">取消</button>
+          <button
+            class="btn primary"
+            type="button"
+            :disabled="!changeDraft.trim() || store.streaming || store.optimizingQuestion"
+            @click="submitChange"
+          >
+            开始作答
+          </button>
+        </div>
+      </template>
+    </NModal>
   </section>
 </template>
 
@@ -477,6 +604,11 @@ function answerText(value: string): string {
   color: var(--text-secondary);
   word-break: break-word;
 }
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .end-btn {
   height: 28px;
   padding: 0 11px;
@@ -499,6 +631,116 @@ function answerText(value: string): string {
 .end-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.change-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.change-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.change-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.change-count {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.optimize-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--primary-line);
+  border-radius: var(--radius-sm);
+  background: var(--primary-faint);
+  color: var(--primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    background 0.16s var(--ease),
+    opacity 0.16s var(--ease);
+}
+.optimize-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+}
+.optimize-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.change-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.7;
+  resize: vertical;
+}
+.change-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.change-input:disabled {
+  background: var(--surface-soft);
+  color: var(--text-tertiary);
+}
+.suggest-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.suggest-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-bg);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s var(--ease),
+    background 0.16s var(--ease),
+    box-shadow 0.16s var(--ease);
+}
+.suggest-item:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-soft);
+}
+.suggest-item.on {
+  border-color: var(--primary);
+  background: var(--primary-faint);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+.suggest-angle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary);
+}
+.suggest-question {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  word-break: break-word;
+}
+.change-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .progress-track {
@@ -888,6 +1130,9 @@ function answerText(value: string): string {
   }
   .record-body {
     padding-left: 16px;
+  }
+  .suggest-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

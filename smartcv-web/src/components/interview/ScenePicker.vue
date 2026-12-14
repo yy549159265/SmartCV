@@ -5,7 +5,8 @@
  * 项目面试：选一个项目，可加考察方向与追问强度。
  * 综合面试：动机 / 规划 / 薪资 / 稳定性 / 真实性，不使用考察方向与追问强度。
  * 排查面试：按简历技能出故障排查、性能优化与方案设计，不选项目与方向。
- * 对话还是清单，等题包生成后再选。
+ * 自由问答：自己输入一道面试题，跳过题包直接进入对话面试。
+ * 对话还是清单，等题包生成后再选；自由问答固定为对话。
  */
 
 import { computed, ref } from 'vue'
@@ -15,10 +16,24 @@ import type {
   InterviewFocus,
   PackFocus,
   PackScene,
+  QuestionSuggestion,
   ResumeProfile,
+  Scene,
 } from '@/api/interview'
 import { message } from '@/utils/feedback'
+import { SCENE_LABEL } from '@/utils/interview'
 import IconGlyph from '@/components/IconGlyph.vue'
+
+/** 场景选项比题包场景多一个 custom；custom 不出题包，直接建一场单题对话。 */
+type SceneChoice = PackScene | 'custom'
+type RouteChoice = 'pack' | 'custom'
+
+/** 某条路线上次留下的题包 / 线程；点进去只切换路线，不影响另一条。 */
+export interface ResumeHint {
+  scene: Scene
+  question: string
+  active: boolean
+}
 
 const props = defineProps<{
   profile: ResumeProfile
@@ -31,6 +46,12 @@ const props = defineProps<{
     focus?: PackFocus
     projectIds: string[]
   } | null
+  /** 两条路线各自的「继续上次」入口。 */
+  resume?: Record<RouteChoice, ResumeHint | null>
+  /** AI 优化题目进行中。 */
+  optimizing?: boolean
+  /** 最近一次改写出的四个备选问法。 */
+  options?: QuestionSuggestion[]
 }>()
 
 const emit = defineEmits<{
@@ -43,6 +64,12 @@ const emit = defineEmits<{
       projectIds: string[]
     },
   ]
+  /** 自由问答：用户自拟的题目，直接创建面试，不生成问题包。 */
+  direct: [question: string]
+  /** 回到某条路线上次的题包或线程。 */
+  resume: [route: RouteChoice]
+  /** 把当前自拟题改写成四个备选问法。 */
+  optimize: [question: string]
 }>()
 
 const FOCUS_OPTIONS: {
@@ -58,13 +85,15 @@ const FOCUS_OPTIONS: {
 
 const FOCUS_VALUES = FOCUS_OPTIONS.map((option) => option.value)
 
-const scene = ref<PackScene>(
+const scene = ref<SceneChoice>(
   props.initial?.scene === 'comprehensive'
     ? 'comprehensive'
     : props.initial?.scene === 'scenario'
       ? 'scenario'
       : 'project',
 )
+/** 自由问答的题目；只在这个场景使用，切换场景时保留，便于来回比较。 */
+const question = ref('')
 const followDepth = ref<FollowDepth>(props.initial?.followDepth ?? 'normal')
 // 考察方向可选：没有默认选中项，不选时传 null，生成请求按 balanced 混合出题。
 // 旧题包里的 balanced 同样视为未选择。
@@ -82,9 +111,42 @@ if (!selectedProjects.value.length && props.profile.projects[0]) {
 }
 
 const projects = computed(() => props.profile.projects)
-const canGenerate = computed(
-  () => scene.value !== 'project' || selectedProjects.value.length === 1,
-)
+const canGenerate = computed(() => {
+  if (scene.value === 'custom') return Boolean(question.value.trim())
+  return scene.value !== 'project' || selectedProjects.value.length === 1
+})
+
+const resumeRows = computed(() => {
+  const rows: {
+    route: RouteChoice
+    title: string
+    question: string
+    active: boolean
+  }[] = []
+  const pack = props.resume?.pack
+  if (pack) {
+    rows.push({
+      route: 'pack',
+      title: SCENE_LABEL[pack.scene],
+      question: pack.question,
+      active: pack.active,
+    })
+  }
+  const custom = props.resume?.custom
+  if (custom) {
+    rows.push({
+      route: 'custom',
+      title: SCENE_LABEL.custom,
+      question: custom.question,
+      active: custom.active,
+    })
+  }
+  return rows
+})
+
+function chooseOption(option: QuestionSuggestion) {
+  question.value = option.question
+}
 
 function toggleProject(id: string) {
   selectedProjects.value = [id]
@@ -96,6 +158,15 @@ function toggleFocus(value: InterviewFocus) {
 }
 
 function submit() {
+  if (scene.value === 'custom') {
+    const text = question.value.trim()
+    if (!text) {
+      message.warning('请输入要练习的面试问题')
+      return
+    }
+    emit('direct', text)
+    return
+  }
   if (!canGenerate.value) {
     message.warning('请选择一个项目')
     return
@@ -114,6 +185,28 @@ function submit() {
     <header class="panel-head">
       <h2 class="panel-title">选择面试场景</h2>
     </header>
+
+    <div v-if="resumeRows.length" class="resume">
+      <h3 class="block-title">继续上次</h3>
+      <div class="resume-list">
+        <button
+          v-for="row in resumeRows"
+          :key="row.route"
+          type="button"
+          class="resume-row"
+          :disabled="generating"
+          @click="emit('resume', row.route)"
+        >
+          <span class="resume-body">
+            <span class="resume-title">{{ row.title }}</span>
+            <span class="resume-question">{{ row.question }}</span>
+          </span>
+          <span class="resume-chip" :class="{ live: row.active }">
+            {{ row.active ? '答题中' : '待继续' }}
+          </span>
+        </button>
+      </div>
+    </div>
 
     <div class="segments" role="group" aria-label="面试场景">
       <button
@@ -143,6 +236,52 @@ function submit() {
         <span class="segment-title">排查面试</span>
         <span class="segment-desc">按简历技能出故障排查、性能优化与方案设计题</span>
       </button>
+      <button
+        type="button"
+        class="segment"
+        :class="{ on: scene === 'custom' }"
+        @click="scene = 'custom'"
+      >
+        <span class="segment-title">自由问答</span>
+        <span class="segment-desc">自己输入一道面试题，跳过题包直接对话</span>
+      </button>
+    </div>
+
+    <div v-if="scene === 'custom'" class="block">
+      <div class="block-head">
+        <h3 class="block-title">面试问题</h3>
+        <span class="block-count">{{ question.length }} / 2000</span>
+        <button
+          class="optimize-btn"
+          type="button"
+          :disabled="optimizing || !question.trim()"
+          @click="emit('optimize', question.trim())"
+        >
+          <IconGlyph name="sparkles" :size="14" />
+          {{ optimizing ? '正在优化…' : 'AI 优化题目' }}
+        </button>
+      </div>
+      <textarea
+        v-model="question"
+        class="question-input"
+        rows="4"
+        maxlength="2000"
+        placeholder="输入你想练习的面试题，例如：你在这个项目里怎么做缓存一致性？"
+      ></textarea>
+      <div v-if="options?.length" class="suggest-grid" role="group" aria-label="优化后的问法">
+        <button
+          v-for="(option, index) in options"
+          :key="index"
+          type="button"
+          class="suggest-item"
+          :class="{ on: question === option.question }"
+          :aria-pressed="question === option.question"
+          @click="chooseOption(option)"
+        >
+          <span class="suggest-angle">{{ option.angle || `问法 ${index + 1}` }}</span>
+          <span class="suggest-question">{{ option.question }}</span>
+        </button>
+      </div>
     </div>
 
     <div v-if="scene === 'project'" class="block">
@@ -245,7 +384,17 @@ function submit() {
         @click="submit"
       >
         <span v-if="generating" class="spinner" aria-hidden="true"></span>
-        {{ generating ? '正在生成问题包…' : error ? '重新生成问题包' : '生成问题包' }}
+        {{
+          generating
+            ? scene === 'custom'
+              ? '正在进入面试…'
+              : '正在生成问题包…'
+            : scene === 'custom'
+              ? '进入对话面试'
+              : error
+                ? '重新生成问题包'
+                : '生成问题包'
+        }}
         <IconGlyph v-if="!generating" name="arrow-right" :size="15" />
       </button>
     </footer>
@@ -267,9 +416,75 @@ function submit() {
   letter-spacing: -0.01em;
 }
 
+.resume {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+.resume-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.resume-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-soft);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s var(--ease),
+    background 0.16s var(--ease);
+}
+.resume-row:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--panel-bg);
+}
+.resume-row:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.resume-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.resume-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.resume-question {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+.resume-chip {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--panel-bg);
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  line-height: 19px;
+}
+.resume-chip.live {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
 .segments {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 12px;
 }
 .segment {
@@ -333,6 +548,88 @@ function submit() {
   font-size: 13.5px;
   line-height: 1.65;
   color: var(--text-tertiary);
+}
+.question-input {
+  width: 100%;
+  min-height: 108px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-bg);
+  color: var(--text);
+  font-size: 14.5px;
+  line-height: 1.7;
+  resize: vertical;
+}
+.question-input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.optimize-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--primary-line);
+  border-radius: var(--radius-sm);
+  background: var(--primary-faint);
+  color: var(--primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    background 0.16s var(--ease),
+    opacity 0.16s var(--ease);
+}
+.optimize-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+}
+.optimize-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.suggest-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 10px;
+}
+.suggest-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-bg);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s var(--ease),
+    background 0.16s var(--ease),
+    box-shadow 0.16s var(--ease);
+}
+.suggest-item:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-soft);
+}
+.suggest-item.on {
+  border-color: var(--primary);
+  background: var(--primary-faint);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+.suggest-angle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary);
+}
+.suggest-question {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  word-break: break-word;
 }
 
 .choice-grid {
@@ -516,7 +813,8 @@ function submit() {
     padding: 20px 18px 24px;
   }
   .segments,
-  .choice-grid {
+  .choice-grid,
+  .suggest-grid {
     grid-template-columns: 1fr;
   }
   .panel-foot {

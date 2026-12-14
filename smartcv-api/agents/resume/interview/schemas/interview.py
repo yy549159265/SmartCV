@@ -23,7 +23,10 @@ class InterviewerTurn(InterviewModel):
     """面试官对一轮回答的评价与下一步决策。"""
 
     off_topic: bool = Field(False, description="回答是否明显答非所问")
-    leaks: list[str] = Field(default_factory=list, description="命中的露馅信号")
+    leaks: list[str] = Field(
+        default_factory=list,
+        description="没讲到的关键点：未覆盖的考察点或命中的露馅信号，每条写具体缺口",
+    )
     feedback: str = Field(
         "",
         description="给候选人的改进建议：先具体肯定，再给最多一条可选补充；"
@@ -32,7 +35,9 @@ class InterviewerTurn(InterviewModel):
     decision: Literal["follow_up", "next_card", "end"] = Field(
         "follow_up", description="继续追问 / 下一题 / 结束"
     )
-    followup_id: str = Field("", description="选择的预设追问 id；动态追问时留空")
+    followup_id: str = Field(
+        "", description="已弃用：预设追问由系统按题包顺序选取，保持为空"
+    )
     dynamic_question: str = Field("", description="需要动态追问时填完整问题")
     dynamic_level: FollowLevel = Field("L2", description="动态追问级别")
     dynamic_reason: Literal["", "new_anchor", "contradiction", "metric_anomaly", "shallow"] = Field(
@@ -92,6 +97,7 @@ class InterviewStateView(InterviewModel):
     current_card_id: str = ""
     current_question: str = ""
     current_level: FollowLevel | None = None
+    current_is_dynamic: bool = Field(False, description="当前问题是否为动态追问")
     index: int = 0
     total: int = 0
     dynamic_count: int = 0
@@ -111,15 +117,17 @@ class InterviewState(TypedDict, total=False):
     """
 
     # ---- 本轮输入：START 按 action 分发，节点执行完会清空 ----
-    action: str  # answer / skip / skip_followup / teach / teach_message / return / end，决定走哪个节点
+    action: str  # answer / skip / skip_followup / teach / teach_message / return / new_question / end，决定走哪个节点
     answer: str  # 本轮回答正文；仅 answer 节点读取
     message: str  # 讲解模式下的用户追问；仅 teach_message 节点读取
+    question: str  # 自由问答换题的新问题；仅 new_question 节点读取
 
     # ---- 建场上下文：create_thread 写入，之后只读 ----
     thread_id: str  # 线程 id；读检查点时用于确认拿到的确实是本线程
     owner_session: str  # 浏览器会话 id；防止换一个页面就读到别人的面试
     use_mode: str  # dialog；清单自测不建场，后端出题也不依赖它
-    scene: str  # project / comprehensive / scenario；决定面试官提示词与复盘口径
+    scene: str  # project / comprehensive / scenario / custom；决定面试官提示词与复盘口径
+    custom_mode: bool  # 自由问答：单题答完不自动收场，等用户主动结束
     follow_depth: str  # normal / deep / ""；只影响面试官的追问强度
     focus: str  # business / tech / architecture / review；综合面试为 balanced，约束追问方向
     profile: dict  # 用户确认后的 ResumeProfile；出题与参考答案的唯一事实来源
@@ -134,7 +142,7 @@ class InterviewState(TypedDict, total=False):
     current_is_dynamic: bool  # 当前问题是否为面试官临场生成的动态追问
     current_followup_id: str  # 当前预设追问 id；主问题或动态追问为空
     asked_followups: list[str]  # 已问过的预设追问 id，避免同一条追问反复出现
-    followup_used: dict[str, int]  # {cardId: 已追问次数}，用于单卡追问上限
+    followup_used: dict[str, int]  # {cardId: 已问预设追问条数}，用于回退与展示
     dynamic_count: int  # 本场动态追问总数，用于每场上限与复盘统计
     consecutive_off_topic: int  # 连续答非所问次数，达到阈值后强制换题
     reanswer_pending: bool  # 重答标记；下一轮记录记作 reanswer

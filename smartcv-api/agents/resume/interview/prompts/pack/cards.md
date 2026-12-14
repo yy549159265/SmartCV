@@ -83,4 +83,5 @@
 - `id`、`followUps[].id`、`dynamicQuestions`、`referenceAnswer` 由后端生成或清空，不要输出。
 - `mainQuestion` 为空字符串的卡片会被后端丢弃。
 - `followUps` 至少 3 条，推荐 4 条，最多 5 条；每条必须写 `level`、`question`、`intent`。
+  数组按 L1 → L2 → L3 的顺序排列，同层多条保持递进，不要把 L3 写在 L1 / L2 前面。
 - 主问题与追问都不要输出 `referenceAnswer`，答案由进入清单后由用户主动触发生成。 

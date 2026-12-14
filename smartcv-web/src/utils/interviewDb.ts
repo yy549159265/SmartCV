@@ -2,8 +2,8 @@
  * 模拟面试的浏览器持久化（IndexedDB `smartcv-interview` v1）。
  *
  *   profiles  key = resumeFingerprint，保留最近 3 份
- *   packs     key = pack.id，保留最近 3 份（进行中会话引用的包不删）
- *   sessions  key = threadId，保留进行中的一场 + 最近 5 条已结束（对话 / 清单）
+ *   packs     key = pack.id，保留最近 3 份（被路线绑定的包与进行中会话引用的包不删）
+ *   sessions  key = threadId，每条路线保留进行中的一场 + 最近 5 条已结束（对话 / 清单）
  *
  * localStorage 只放指针（见 stores/interview.ts），大对象都留在这里。
  */
@@ -21,6 +21,7 @@ import type {
   ResumeProfile,
   Scene,
   TeachingEvent,
+  TechLevel,
   TokenUsage,
   UseMode,
 } from '@/api/interview'
@@ -62,6 +63,8 @@ export interface PackRecord {
   createdAt: number
   /** 第 3 步问题包生成的 token 用量。 */
   usage?: TokenUsage
+  /** 被题包路线或自由问答路线挂住；绑定的包不参与按数量淘汰。 */
+  pinned?: boolean
 }
 
 export interface SessionRecord {
@@ -191,14 +194,26 @@ function normalizeSession(record: SessionRecord): SessionRecord {
   }
 }
 
+/** 旧画像的「掌握」已改名为「了解」；读出来时统一迁移，避免技能从分组里消失。 */
+function normalizeTechLevels(profile: ResumeProfile): ResumeProfile {
+  let changed = false
+  const techStacks = profile.techStacks.map((item) => {
+    if ((item.level as string) !== '掌握') return item
+    changed = true
+    return { ...item, level: '了解' as TechLevel }
+  })
+  return changed ? { ...profile, techStacks } : profile
+}
+
 /** 旧记录可能还留着证据不足的项目；读出来时统一剔除，避免各页面各过滤一套。 */
 function pruneUnanchoredProjects(record: ProfileRecord): ProfileRecord {
+  const profile = normalizeTechLevels(record.profile)
   const counts = new Map<string, number>()
   for (const anchor of record.anchors) {
     if (!anchor.projectId) continue
     counts.set(anchor.projectId, (counts.get(anchor.projectId) ?? 0) + 1)
   }
-  const projects = record.profile.projects.filter(
+  const projects = profile.projects.filter(
     (project) => (counts.get(project.id) ?? 0) >= MIN_PROJECT_ANCHORS,
   )
   const kept = new Set(projects.map((project) => project.id))
@@ -206,12 +221,13 @@ function pruneUnanchoredProjects(record: ProfileRecord): ProfileRecord {
     (anchor) => !anchor.projectId || kept.has(anchor.projectId),
   )
   if (
-    projects.length === record.profile.projects.length &&
+    profile === record.profile &&
+    projects.length === profile.projects.length &&
     anchors.length === record.anchors.length
   ) {
     return record
   }
-  return { ...record, profile: { ...record.profile, projects }, anchors }
+  return { ...record, profile: { ...profile, projects }, anchors }
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null
@@ -335,7 +351,7 @@ export async function prunePacks(): Promise<void> {
   const stale: PackRecord[] = []
   let kept = 0
   for (const record of packs) {
-    if (keep.has(record.id)) continue
+    if (keep.has(record.id) || record.pinned) continue
     kept += 1
     if (kept > PACK_KEEP) stale.push(record)
   }
@@ -371,14 +387,27 @@ export async function listSessions(): Promise<SessionRecord[]> {
     .sort((a, b) => (b.endedAt || b.startedAt) - (a.endedAt || a.startedAt))
 }
 
+/** 题包面试与自由问答是两条独立路线，各自保留一场进行中的会话。 */
+function sessionRoute(session: SessionRecord): 'pack' | 'custom' {
+  return session.scene === 'custom' ? 'custom' : 'pack'
+}
+
 export async function pruneSessions(): Promise<void> {
   const sessions = await listSessions()
   const active = sessions.filter((session) => session.status === 'active')
   const finished = sessions.filter((session) => session.status === 'finished')
-  const stale = [
-    ...active.slice(1),
-    ...finished.slice(FINISHED_KEEP),
-  ]
+  // listSessions 已按时间倒序：每条路线只留最新一场 active。
+  const keptRoutes = new Set<string>()
+  const staleActive: SessionRecord[] = []
+  for (const session of active) {
+    const route = sessionRoute(session)
+    if (keptRoutes.has(route)) {
+      staleActive.push(session)
+      continue
+    }
+    keptRoutes.add(route)
+  }
+  const stale = [...staleActive, ...finished.slice(FINISHED_KEEP)]
   if (!stale.length) return
   await withStore('sessions', 'readwrite', (store) => {
     for (const record of stale) store.delete(record.threadId)

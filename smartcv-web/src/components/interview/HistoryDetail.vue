@@ -11,7 +11,7 @@ import type {
 } from '@/api/interview'
 import type { SessionRecord } from '@/utils/interviewDb'
 import type { ReviewRound } from '@/utils/interviewReview'
-import { formatDateTime } from '@/utils/interview'
+import { SCENE_LABEL, formatDateTime } from '@/utils/interview'
 import {
   attemptLabel,
   groupReviewRounds,
@@ -38,6 +38,8 @@ const emit = defineEmits<{
 }>()
 
 const isChecklist = computed(() => props.session.useMode === 'checklist')
+/** 与导出 HTML 共用同一套场景标题：自由问答不能显示成「项目面试」。 */
+const sceneLabel = computed(() => SCENE_LABEL[props.session.scene] || '模拟面试')
 const teaching = computed<TeachingEvent[]>(() => props.session.teaching ?? [])
 const timeLabel = computed(() =>
   formatDateTime(props.session.endedAt || props.session.startedAt),
@@ -104,7 +106,7 @@ function onExport(): void {
   <section v-else class="review">
     <header class="review-head">
       <div class="head-copy">
-        <h2 class="review-title">项目面试</h2>
+        <h2 class="review-title">{{ sceneLabel }}</h2>
         <p class="review-sub">
           {{ timeLabel }} · {{ summary.records.length }} 条作答记录 ·
           {{ teaching.length }} 次讲解

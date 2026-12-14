@@ -115,6 +115,21 @@ class QuestionCard(InterviewModel):
     )
 
 
+class CustomQuestionCard(QuestionCard):
+    """自由问答用的单题卡：题目由用户自拟，没有预设追问链与露馅信号。
+
+    只放宽这两项出题约束；其余字段与出题卡一致，运行时仍然按 QuestionCard
+    参与评估、讲解与示例回答。
+    """
+
+    follow_ups: list[FollowUp] = Field(
+        default_factory=list, description="自由问答没有预设追问链；追问由面试官按回答临场生成"
+    )
+    leak_signals: list[str] = Field(
+        default_factory=list, description="自由问答没有预设露馅信号，由面试官按回答判断"
+    )
+
+
 class PackGroupResult(InterviewModel):
     """问题生成 Agent 针对一个分组（项目 / 综合主题）的结构化输出。"""
 

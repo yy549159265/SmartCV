@@ -192,8 +192,13 @@ async function onLibraryAuthorize() {
     await documents.refreshFiles()
     message.success('已获得文件夹读写权限')
   } else {
-    message.warning('未获得文件夹权限，请在浏览器提示中允许后重试')
+    message.error(documents.permissionError || '未获得文件夹权限', { duration: 8000 })
   }
+}
+
+async function onLibraryRebind() {
+  const ok = await documents.bindFolder()
+  if (ok) message.success(`已连接备份文件夹：${documents.folderName}`)
 }
 
 async function onRefreshLibrary() {
@@ -561,8 +566,16 @@ const showGallery = ref(false)
           <p class="library-dialog-empty-title">
             {{ documents.status === 'denied' ? '文件夹权限被拒绝' : '需要授权才能读取文件' }}
           </p>
-          <p class="library-dialog-empty-text">浏览器重新打开页面后会收回文件夹权限，授权一次即可继续。</p>
-          <n-button size="small" type="primary" @click="onLibraryAuthorize">授权访问</n-button>
+          <p class="library-dialog-empty-text">
+            {{
+              documents.permissionError ||
+              '浏览器重新打开页面后会收回文件夹权限，授权一次即可继续。'
+            }}
+          </p>
+          <div class="library-dialog-empty-actions">
+            <n-button size="small" type="primary" @click="onLibraryAuthorize">授权访问</n-button>
+            <n-button size="small" quaternary @click="onLibraryRebind">重新选择文件夹</n-button>
+          </div>
         </div>
 
         <div v-else class="library-dialog-list">
@@ -1038,6 +1051,11 @@ const showGallery = ref(false)
   gap: 7px;
   padding: 22px 14px;
   text-align: center;
+}
+.library-dialog-empty-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
 }
 .library-dialog-empty-icon {
   display: inline-flex;

@@ -45,9 +45,9 @@ SmartCV = AI 简历制作与优化工具。前端 Vue 3 + Vite + TS + Pinia + na
    需要模型判断时由 `market_agent.py` 把回调（分流 / 筛选）传进采集器。
 9. **市场结论必须可溯源**：所有 findings 带 `evidence_ids`，代码过滤不存在的编号；
    编不出来就留空，不靠模型补写来源。
-10. **面试问题包是唯一题源**：对话面试只从当前卡的追问链里选，或按规则生成动态追问，
-    不脱离问题包自由出题；单锚点追问 ≤3 轮、单场动态问题 ≤5 条、连续两次答非所问
-    进入下一题，全部由 `agents/resume/interview/policy.py` 的纯函数兜底。
+10. **面试问题包是唯一题源**：对话面试按顺序问完当前卡的预设追问链，或按规则生成
+    动态追问，不脱离问题包自由出题；单场动态问题 ≤5 条、连续两次答非所问进入下一题，
+    全部由 `agents/resume/interview/policy.py` 的纯函数兜底。
 11. **面试不得虚构事实**：问题与参考答案只基于用户确认后的 `ResumeProfile + Anchor[]`，
     不把原始简历发给问题生成 Agent；`/pack` 只出题，不生成答案。进入清单后，
     答案能落到画像事实上就按事实写；依据不足时保留 `missingInfo`，同时生成一份
@@ -94,7 +94,7 @@ smartcv-api/            FastAPI + LangGraph 后端（Python）
                         -> compose；tools/ 下是搜索 / 抓取 / 来源适配器
                         prompts/ 下是各 agent 的提示词 md
     resume/interview/   模拟面试：简历分析 -> 问题包 -> 面试官 / 教学导师（LangGraph）
-                        policy.py 管追问轮次、动态配额与问题包校验
+                        policy.py 管追问链推进、动态追问与问题包校验
                         prompts/ 下是各 agent 的提示词 md
     single/             单次 LLM：润色 / 增强 / 分析
     skill/              coordinate / diagnose / review 三份 SKILL.md（运行时按需加载）
@@ -129,8 +129,8 @@ script/                 docker-compose.yml / searxng / smartcv.sh 等部署文�
 
 模拟面试目录约定（`smartcv-api/agents/resume/interview/`）：`graph.py` 只做 action 分发、
 检查点与事件出口；`resume_agent.py` / `pack_agent.py` / `interviewer_agent.py` /
-`teacher_agent.py` 各自负责一次模型调用（问题包按组并发）；`policy.py` 是追问轮次、
-动态配额、下一题与问题包校验的唯一出处；`schemas.py` 是跨层数据结构的唯一出处；
+`teacher_agent.py` 各自负责一次模型调用（问题包按组并发）；`policy.py` 是追问链推进、
+动态追问、下一题与问题包校验的唯一出处；`schemas.py` 是跨层数据结构的唯一出处；
 `prompts/<阶段>/*.md` 是提示词。
 
 ## 启动与验证
@@ -181,7 +181,7 @@ cd smartcv-api && python -m compileall .
 | 改市场提示词 | `smartcv-api/agents/resume/marker/prompts/**/*.md` |
 | 改市场页交互 | `smartcv-web/src/pages/MarketInsightsPage.vue` + `api/market.ts` + `stores/marketSources.ts` + `composables/useMarketResearch.ts` / `useMarketMotion.ts` |
 | 改市场设置 | `smartcv-web/src/pages/ProviderSettingsPage.vue` 的「市场洞察」页签 |
-| 改面试流程 / 追问策略 | `agents/resume/interview/graph.py`（编排）+ `interviewer_agent.py` + `policy.py`（轮次 / 动态配额 / 校验的唯一出处） |
+| 改面试流程 / 追问策略 | `agents/resume/interview/graph.py`（编排）+ `interviewer_agent.py` + `policy.py`（追问链 / 动态追问 / 校验的唯一出处） |
 | 改面试问题包 | `agents/resume/interview/pack_agent.py` + `prompts/pack/*.md` + `schemas.py`（校验在 `policy.py`） |
 | 改面试提示词 | `agents/resume/interview/prompts/**/*.md` |
 | 改面试页交互 | `smartcv-web/src/pages/InterviewPage.vue` + `api/interview.ts` + `stores/interview.ts` + `utils/interviewDb.ts` |
@@ -244,7 +244,7 @@ cd smartcv-api && python -m compileall .
   只提示，不允许中断整条流水线。
 - 来源适配器：新来源实现 `JobSourceAdapter`（网页型）或 `JobBoardAdapter`（结构化岗位）
   并注册；采集器只认 `SourcePage` / `JobPosting`，不要在 agent 里判断具体站点。
-- 模拟面试的数据结构只放 `agents/resume/interview/schemas.py`；追问轮次、动态配额、
+- 模拟面试的数据结构只放 `agents/resume/interview/schemas.py`；追问链推进、动态追问、
   下一题选择与问题包校验只放 `policy.py`，agent 与路由不要各写一套。
 - 面试提示词按阶段放 `agents/resume/interview/prompts/<阶段>/*.md`，模块加载时读取；
   答案的事实边界写进提示词，同时由代码做数字 / 项目名校验。

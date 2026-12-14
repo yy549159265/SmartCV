@@ -9,7 +9,12 @@ export interface BackupFileInfo {
 
 /** 市场洞察的来源库：和简历放在同一个备份文件夹里，但不作为简历展示。 */
 export const MARKET_SOURCES_FILE = 'market-sources.json'
-const RESERVED_FILES = new Set([MARKET_SOURCES_FILE.toLowerCase()])
+/** OpenAI 设置的多套模型配置：同样放在备份文件夹，但不作为简历展示。 */
+export const PROVIDER_CONFIGS_FILE = 'provider-configs.json'
+const RESERVED_FILES = new Set([
+  MARKET_SOURCES_FILE.toLowerCase(),
+  PROVIDER_CONFIGS_FILE.toLowerCase(),
+])
 
 function isJsonName(name: string): boolean {
   return /\.json$/i.test(name)

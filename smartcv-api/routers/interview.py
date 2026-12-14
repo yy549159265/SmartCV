@@ -24,6 +24,8 @@ from agents.resume.interview.schemas import (
     FollowUpDraft,
     PackRequest,
     ProfileRequest,
+    QuestionOptimizeRequest,
+    QuestionSuggestionSet,
     ReferenceAnswer,
     SampleAnswerHttpRequest,
     StreamRequest,
@@ -115,6 +117,35 @@ async def edit_content(req: ContentEditRequest):
         logger.exception("内容修改失败")
         return JSONResponse(
             status_code=502, content=error(502, f"内容修改失败：{str(exc)[:200]}")
+        )
+
+    return ok({**result.model_dump(by_alias=True), "usage": meter.snapshot()})
+
+
+@router.post("/custom/optimize")
+async def optimize_custom_question(req: QuestionOptimizeRequest):
+    """把自由问答的自拟题改写成四个可选问法。
+
+    只做选题辅助：不建线程、不落库；用户选中某个选项后再走 `/thread`。
+    """
+    try:
+        question = policy.validate_custom_question(req.question)
+    except policy.PolicyError as exc:
+        return JSONResponse(status_code=400, content=error(400, str(exc)))
+
+    req = req.model_copy(update={"question": question})
+    try:
+        with collect_usage() as meter:
+            result = await general_answer_agent.run(
+                req.provider, req, QuestionSuggestionSet
+            )
+    except general_answer_agent.GeneralAgentError as exc:
+        logger.warning("自拟题改写未通过校验：%s", str(exc)[:300])
+        return JSONResponse(status_code=502, content=error(502, str(exc)[:800]))
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("自拟题改写失败")
+        return JSONResponse(
+            status_code=502, content=error(502, f"题目优化失败：{str(exc)[:200]}")
         )
 
     return ok({**result.model_dump(by_alias=True), "usage": meter.snapshot()})
@@ -278,11 +309,26 @@ async def thread(
     req: ThreadRequest,
     session_id: str | None = Depends(get_agent_session),
 ):
-    """第 3 步：题包生成后选中对话面试，创建检查点；不调用模型、不重新出题。"""
-    try:
-        policy.validate_thread(req)
-    except policy.PolicyError as exc:
-        return JSONResponse(status_code=400, content=error(400, str(exc)))
+    """题包或自拟问题创建检查点；不调用模型、不重新出题。
+
+    普通出题传 `cards`；自由问答传 `customQuestion`，后端把这一道题做成一题卡，
+    跳过问题包与方式选择直接进入对话面试。
+    """
+    custom_question = ""
+    if req.custom_question:
+        try:
+            custom_question = policy.validate_custom_question(req.custom_question)
+        except policy.PolicyError as exc:
+            return JSONResponse(status_code=400, content=error(400, str(exc)))
+    elif req.scene == "custom":
+        return JSONResponse(
+            status_code=400, content=error(400, "自由问答需要提供面试问题")
+        )
+    else:
+        try:
+            policy.validate_thread(req)
+        except policy.PolicyError as exc:
+            return JSONResponse(status_code=400, content=error(400, str(exc)))
 
     thread_id = new_thread_id()
     try:
@@ -296,6 +342,7 @@ async def thread(
             profile=req.profile,
             anchors=req.anchors,
             cards=req.cards,
+            custom_question=custom_question,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("面试检查点创建失败")
@@ -316,11 +363,17 @@ async def stream(
         return JSONResponse(status_code=422, content=error(422, "回答不能为空"))
     if req.action == "teach_message" and not req.message.strip():
         return JSONResponse(status_code=422, content=error(422, "内容不能为空"))
+    if req.action == "new_question" and not req.question.strip():
+        return JSONResponse(status_code=422, content=error(422, "请输入新的面试问题"))
 
     values = await interview_graph.load_values(req.thread_id, session_id)
     if values is None:
         return JSONResponse(
             status_code=404, content=error(404, "面试不存在或已过期，请重新开始")
+        )
+    if req.action == "new_question" and not values.get("custom_mode"):
+        return JSONResponse(
+            status_code=409, content=error(409, "只有自由问答可以换题")
         )
     try:
         policy.validate_action(req.action, values.get("phase") or "interviewing")
@@ -342,6 +395,7 @@ async def stream(
                     action=req.action,
                     answer=req.answer,
                     message=req.message,
+                    question=req.question,
                     owner_session=session_id,
                     emit=put,
                 )

@@ -36,7 +36,7 @@ const emit = defineEmits<{
   save: [profile: ResumeProfile, anchors: Anchor[], usage: TokenUsage | null]
 }>()
 
-const LEVELS: TechLevel[] = ['精通', '熟练', '掌握']
+const LEVELS: TechLevel[] = ['精通', '熟练', '了解']
 const ANCHOR_KINDS: AnchorKind[] = ['metric', 'architecture', 'tech', 'result', 'contribution']
 const ANCHOR_INFO =
   '锚点取自简历原文，出题会围绕这些句子追问；同一项目少于 2 条时不单独展示。'

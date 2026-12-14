@@ -6,6 +6,7 @@
   - `FollowUpAnswerSet`   追问示范答案（`general/follow_up_answers.md`）
   - `FollowUpDraft`       按用户方向新增一条追问（`general/follow_up_add.md`）
   - `SampleAnswer`        按本轮改进建议生成的简短示例回答（`general/sample_answer.md`）
+  - `QuestionSuggestionSet` 自拟题改写为四个备选问法（`general/question_optimize.md`）
   - `ContentEditOutput`   通用内容编辑，用于证据锚点（`general/anchor.md`）与追问（`general/follow_up.md`）
 
 `prompts/general/base.md` 是通用模板，`{{role}}` / `{{input}}` / `{{output}}` /
@@ -42,6 +43,9 @@ from agents.resume.interview.schemas import (
     FollowUpAnswersRequest,
     FollowUpDraft,
     QuestionCard,
+    QuestionOptimizeRequest,
+    QuestionSuggestion,
+    QuestionSuggestionSet,
     ReferenceAnswer,
     ResumeProfile,
     SampleAnswer,
@@ -293,6 +297,14 @@ def _sample_answer_payload(req: SampleAnswerRequest) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
+def _question_optimize_payload(req: QuestionOptimizeRequest) -> str:
+    """原题 + 画像；没有画像时只给原题，避免模型凭空编造候选人经历。"""
+    payload: dict[str, Any] = {"question": req.question}
+    if req.profile is not None:
+        payload["profile"] = profile_payload(req.profile)
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def _edit_payload(req: ContentEditRequest) -> str:
     payload = {
         "scene": req.scene,
@@ -436,6 +448,31 @@ def _finalize_sample_answer(
     output.answer = text
     logger.info("interview sample answer generated: card=%s", req.card.id or "-")
     return output
+
+
+def _finalize_question_options(
+    output: QuestionSuggestionSet, req: QuestionOptimizeRequest
+) -> QuestionSuggestionSet:
+    """去空白、去重，并保证正好给出四个可选问法；不够四个就重试。"""
+    seen: set[str] = set()
+    items: list[QuestionSuggestion] = []
+    for item in output.questions:
+        question = (item.question or "").strip()
+        key = re.sub(r"\s+", "", question).lower()
+        if not question or key in seen:
+            continue
+        seen.add(key)
+        items.append(
+            QuestionSuggestion(angle=(item.angle or "").strip(), question=question)
+        )
+
+    if len(items) < 4:
+        raise GeneralAgentError("AI 没有返回四个可用的问法，请重试")
+
+    logger.info("custom question optimized: options=%d", len(items))
+    return QuestionSuggestionSet(
+        questions=items[:4], summary=(output.summary or "").strip()
+    )
 
 
 def _merge_content(
@@ -614,6 +651,17 @@ _SPECS: dict[type[BaseModel], _AgentSpec] = {
         invalid_message="AI 示范回答格式不正确：",
         use_agent=False,
         thread_prefix="interview-sample-answer",
+    ),
+    QuestionSuggestionSet: _AgentSpec(
+        prompt="question_optimize.md",
+        temperature=0.5,
+        stage="interview-question-optimize",
+        payload=_question_optimize_payload,
+        finalize=_finalize_question_options,
+        empty_message="AI 没有返回可用的问法，请重试",
+        invalid_message="AI 问法格式不正确：",
+        use_agent=False,
+        thread_prefix="interview-question-optimize",
     ),
     ContentEditOutput: _AgentSpec(
         prompt=_edit_prompt,

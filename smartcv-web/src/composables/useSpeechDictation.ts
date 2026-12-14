@@ -1,14 +1,16 @@
 /**
  * 语音输入：两种识别方式共用同一套麦克风采集链路，在「高级设置 · 模拟面试」里切换。
  *
- * sherpa-onnx（默认）：getUserMedia → AudioContext → 低通滤波 → AudioWorklet 采集
- * → 重采样为 16kHz 单声道 Float32 PCM → WebSocket 发送。
- * partial 作为临时文本实时显示，final 落到目标输入框；录音不落盘。
- * 服务地址由 VITE_ASR_WS_URL 配置，未配置时按开发/生产环境取默认值。
+ * sherpa-onnx / DeepSeek 都是非实时识别：
+ * getUserMedia → AudioContext → 低通滤波 → AudioWorklet 采集
+ * → PCM 先留在内存里 → 点停止（或录满 60 秒）后结束录音
+ *   - sherpa-onnx：重采样为 16kHz 单声道 Float32 PCM，经 WebSocket 整段发送，
+ *     收到 final 后取文字；
+ *   - DeepSeek：编码为 16-bit PCM WAV，multipart 上传，取整段文字。
  *
- * DeepSeek 非实时：同样的麦克风采集，但 PCM 先留在内存里；点停止（或录满 60 秒）
- * 后重采样并编码为 16-bit PCM WAV，multipart 上传到 DeepSeek ASR，
- * 拿到整段文字后写进目标输入框，随后释放音频数据。
+ * 识别结果返回前麦克风按钮保持「识别中」。若在设置里开启文字后处理，
+ * 识别文字会再交给后端大模型纠错，成功用纠错结果、失败回退原始文字。
+ * 录音只留在内存，不落盘；服务地址由 VITE_ASR_WS_URL 配置。
  */
 
 import {
@@ -20,8 +22,12 @@ import {
   type Ref,
 } from 'vue'
 
+import { postprocessTranscript } from '@/api/asr'
+import type { TokenUsage } from '@/api/interview'
+import { getProviderSettings, missingProviderFields } from '@/api/provider'
 import {
-  DEEPSEEK_MAX_SECONDS,
+  ASR_MAX_SECONDS,
+  DEFAULT_ASR_POSTPROCESS_PROMPT,
   asrSettings,
   deepSeekAsrEndpoint,
   type AsrMode,
@@ -30,10 +36,14 @@ import { message } from '@/utils/feedback'
 
 /** 服务端要求的采样率；声道由 getUserMedia 的 channelCount=1 保证。 */
 const ASR_SAMPLE_RATE = 16_000
-/** 停止后等待最终结果的时限，超时后保留当前已识别文本。 */
-const FINAL_TIMEOUT = 6_000
+/** sherpa 整段发送时每帧的时长。 */
+const SHERPA_CHUNK_SECONDS = 0.2
+/** 停止录音后等待识别结果的时限。 */
+const FINAL_TIMEOUT = 30_000
 /** WebSocket 建连时限。 */
 const CONNECT_TIMEOUT = 8_000
+/** 文字后处理请求时限；比后端模型超时多留几秒，让后端能先返回错误。 */
+const POSTPROCESS_TIMEOUT = 45_000
 /** 麦克风持续静音多久后放弃本轮识别；静音不代表连接断开，需要单独兜住。 */
 const MUTE_TIMEOUT = 10_000
 const WORKLET_NAME = 'smartcv-pcm-collector'
@@ -91,6 +101,7 @@ registerProcessor('${WORKLET_NAME}', PcmCollector)
 interface ServerMessage {
   type?: string
   text?: string
+  message?: string
   is_final?: boolean
   final?: boolean
 }
@@ -269,20 +280,23 @@ function describeMediaError(error: unknown): string {
   return '无法启动麦克风，请检查设备和权限后重试'
 }
 
-export function useSpeechDictation(target: Ref<string>): {
+export function useSpeechDictation(
+  target: Ref<string>,
+  /** 文字后处理调用模型后回传本次用量，用于第 5 步 token 统计。 */
+  onPostprocessUsage?: (usage: TokenUsage) => void,
+): {
   isSupported: ComputedRef<boolean>
   isListening: Ref<boolean>
-  /** DeepSeek 模式上传识别中；此时录音已结束，结果还没回来。 */
+  /** 录音已结束，正在识别（以及文字后处理）；结果没回来前一直为 true。 */
   isTranscribing: Ref<boolean>
-  mode: ComputedRef<AsrMode>
-  /** 录音波形（0~1），只在 DeepSeek 录音期间有值。 */
+  /** 录音波形（0~1），录音期间有值。 */
   waveform: Ref<number[]>
   /** 本次录音已进行秒数。 */
   elapsed: Ref<number>
   maxSeconds: number
   toggle: () => void
   stop: () => void
-  /** 直接放弃本轮录音 / 上传（切题、跳转、离开作答时用）。 */
+  /** 直接放弃本轮录音 / 识别（切题、跳转、离开作答时用）。 */
   cancel: () => void
 } {
   const mode = computed<AsrMode>(() => asrSettings.value.mode)
@@ -296,7 +310,7 @@ export function useSpeechDictation(target: Ref<string>): {
         typeof AudioWorkletNode !== 'undefined',
     )
     if (!audioReady) return false
-    // sherpa 依赖 WebSocket 流；DeepSeek 依赖 fetch / FormData 上传。
+    // sherpa 用 WebSocket 整段发送；DeepSeek 用 fetch / FormData 上传。
     if (mode.value === 'deepseek') {
       return typeof fetch === 'function' && typeof FormData !== 'undefined'
     }
@@ -307,16 +321,16 @@ export function useSpeechDictation(target: Ref<string>): {
   const isTranscribing = ref(false)
   const waveform = ref<number[]>([])
   const elapsed = ref(0)
-  const maxSeconds = DEEPSEEK_MAX_SECONDS
+  const maxSeconds = ASR_MAX_SECONDS
 
   /** 本次录音实际使用的识别方式；录音过程中切换设置不会影响当前会话。 */
   let activeMode: AsrMode = 'sherpa'
-  /** DeepSeek 录音的原始 PCM 分片与采样率，停止后统一重采样、编码。 */
+  /** 录音 PCM 分片与采样率，停止后统一重采样。 */
   let pcmChunks: Float32Array[] = []
   let captureSampleRate = ASR_SAMPLE_RATE
   let elapsedTimer: number | undefined
   let maxDurationTimer: number | undefined
-  let uploadAbort: AbortController | null = null
+  let requestAbort: AbortController | null = null
 
   let socket: WebSocket | null = null
   let cancelConnect: (() => void) | null = null
@@ -326,32 +340,14 @@ export function useSpeechDictation(target: Ref<string>): {
   let filters: BiquadFilterNode[] = []
   let workletNode: AudioWorkletNode | null = null
   let silentGain: GainNode | null = null
-  let resampler: StreamingResampler | null = null
-  let finalTimer: number | undefined
 
   let sessionId = 0
   let active = false
-  let finishing = false
 
   /** 媒体轨事件解绑函数；释放音频前统一移除，避免回调打到已结束的会话。 */
   let detachTracks: Array<() => void> = []
   let mutedNotified = false
   let muteTimer: number | undefined
-
-  let baseText = ''
-  let finalText = ''
-  let interimText = ''
-
-  function render(): void {
-    target.value = appendText(appendText(baseText, finalText), interimText)
-  }
-
-  function clearFinalTimer(): void {
-    if (finalTimer !== undefined) {
-      window.clearTimeout(finalTimer)
-      finalTimer = undefined
-    }
-  }
 
   function clearMuteTimer(): void {
     if (muteTimer !== undefined) {
@@ -365,7 +361,7 @@ export function useSpeechDictation(target: Ref<string>): {
     elapsed.value = 0
   }
 
-  function clearDeepSeekTimers(): void {
+  function clearCaptureTimers(): void {
     if (elapsedTimer !== undefined) {
       window.clearInterval(elapsedTimer)
       elapsedTimer = undefined
@@ -376,29 +372,26 @@ export function useSpeechDictation(target: Ref<string>): {
     }
   }
 
-  /** 录音开始后启动计时；到 60 秒自动结束并按正常流程上传。 */
-  function beginDeepSeekCapture(): void {
+  /** 开始录音后启动计时；到 60 秒自动结束并按正常流程识别。 */
+  function beginCapture(): void {
     pcmChunks = []
     resetWaveform()
     const startedAt = Date.now()
     elapsedTimer = window.setInterval(() => {
-      elapsed.value = Math.min(
-        DEEPSEEK_MAX_SECONDS,
-        Math.floor((Date.now() - startedAt) / 1000),
-      )
+      elapsed.value = Math.min(ASR_MAX_SECONDS, Math.floor((Date.now() - startedAt) / 1000))
     }, 200)
     maxDurationTimer = window.setTimeout(() => {
-      if (active && activeMode === 'deepseek') finishDeepSeek()
-    }, DEEPSEEK_MAX_SECONDS * 1000)
+      if (active) finishCapture()
+    }, ASR_MAX_SECONDS * 1000)
   }
 
-  /** 结束 DeepSeek 录音：停麦克风，重采样、编码 WAV，再上传识别。 */
-  function finishDeepSeek(): void {
+  /** 结束录音：停麦克风、重采样，再交给当前识别方式。 */
+  function finishCapture(): void {
     if (!active) return
     const token = sessionId
     active = false
     isListening.value = false
-    clearDeepSeekTimers()
+    clearCaptureTimers()
     releaseAudio()
 
     const chunks = pcmChunks
@@ -419,8 +412,8 @@ export function useSpeechDictation(target: Ref<string>): {
       return
     }
 
-    // 后台标签页的定时器可能被节流，按采样点再截一次，保证文件不超过 60 秒。
-    const maxSamples = DEEPSEEK_MAX_SECONDS * ASR_SAMPLE_RATE
+    // 后台标签页的定时器可能被节流，按采样点再截一次，保证不超过 60 秒。
+    const maxSamples = ASR_MAX_SECONDS * ASR_SAMPLE_RATE
     if (samples.length > maxSamples) samples = samples.slice(0, maxSamples)
 
     if (samples.length < ASR_SAMPLE_RATE * MIN_UPLOAD_SECONDS) {
@@ -428,8 +421,70 @@ export function useSpeechDictation(target: Ref<string>): {
       return
     }
 
-    const audio = encodeWav(samples)
-    void uploadDeepSeek(audio, token)
+    isTranscribing.value = true
+    if (activeMode === 'deepseek') {
+      void uploadDeepSeek(encodeWav(samples), token)
+    } else {
+      void recognizeSherpa(samples, token)
+    }
+  }
+
+  function finishTranscription(token: number): void {
+    if (token === sessionId) isTranscribing.value = false
+  }
+
+  /** 创建本轮网络请求的 AbortController，同时作废上一轮。 */
+  function beginRequest(): AbortController {
+    requestAbort?.abort()
+    const controller = new AbortController()
+    requestAbort = controller
+    return controller
+  }
+
+  /**
+   * 识别文字的后处理：开启时交给后端大模型纠错。
+   * 超时、失败或返回空都回退原始文字，不影响输入框已有内容。
+   */
+  async function maybePostprocess(text: string, token: number): Promise<string> {
+    const config = asrSettings.value.postprocess
+    if (!config?.enabled) return text
+    const prompt = (config.prompt || '').trim() || DEFAULT_ASR_POSTPROCESS_PROMPT
+
+    const controller = beginRequest()
+    let timedOut = false
+    const timer = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, POSTPROCESS_TIMEOUT)
+
+    try {
+      const result = await postprocessTranscript(text, prompt, controller.signal)
+      // 即使结果因切题被丢弃，这次后处理的 token 也已经消耗，照样计数。
+      if (result.usage) onPostprocessUsage?.(result.usage)
+      if (token !== sessionId) return text
+      return result.text.trim() || text
+    } catch {
+      if (token !== sessionId) return text
+      message.warning(
+        timedOut ? '文字后处理超时，已使用原始识别结果' : '文字后处理失败，已使用原始识别结果',
+      )
+      return text
+    } finally {
+      window.clearTimeout(timer)
+      if (requestAbort === controller) requestAbort = null
+    }
+  }
+
+  async function handleRecognizedText(text: string, token: number): Promise<void> {
+    if (token !== sessionId) return
+    const source = text.trim()
+    if (!source) {
+      message.warning('没有识别到语音内容，请重试')
+      return
+    }
+    const value = await maybePostprocess(source, token)
+    if (token !== sessionId) return
+    target.value = appendText(target.value, value)
   }
 
   /** 上传 WAV 到 DeepSeek ASR；成功后把整段文字追加到目标输入框并释放音频。 */
@@ -438,14 +493,11 @@ export function useSpeechDictation(target: Ref<string>): {
     const key = apiKey.trim()
     if (!key) {
       message.warning('请先在「高级设置 · 模拟面试」里填写 DeepSeek API Key')
+      finishTranscription(token)
       return
     }
 
-    const controller = new AbortController()
-    uploadAbort?.abort()
-    uploadAbort = controller
-    isTranscribing.value = true
-
+    const controller = beginRequest()
     const form = new FormData()
     form.append('file', audio, `speech-${Date.now()}.wav`)
 
@@ -463,33 +515,18 @@ export function useSpeechDictation(target: Ref<string>): {
 
       const payload = (await response.json()) as { text?: unknown }
       if (token !== sessionId) return
-      const text = typeof payload.text === 'string' ? payload.text.trim() : ''
-      if (!text) {
-        message.warning('没有识别到语音内容，请重试')
-        return
-      }
-      target.value = appendText(target.value, text)
+      const text = typeof payload.text === 'string' ? payload.text : ''
+      await handleRecognizedText(text, token)
     } catch (error) {
       if (controller.signal.aborted || token !== sessionId) return
       message.warning(describeUploadError(error))
     } finally {
-      // 上传结束（无论成败）立即丢掉音频：表单字段和 PCM 分片都不再保留。
-      // 会话已换掉时不要动 pcmChunks，那可能已经是下一轮录音的数据。
+      // 识别结束（无论成败）立即丢掉音频：表单字段和 PCM 分片都不再保留。
       form.delete('file')
-      if (token === sessionId) {
-        pcmChunks = []
-        isTranscribing.value = false
-      }
-      if (uploadAbort === controller) uploadAbort = null
+      if (token === sessionId) pcmChunks = []
+      if (requestAbort === controller) requestAbort = null
+      finishTranscription(token)
     }
-  }
-
-  /** 放弃正在上传的识别结果，并让还在路上的响应失效。 */
-  function cancelUpload(): void {
-    sessionId += 1
-    uploadAbort?.abort()
-    uploadAbort = null
-    isTranscribing.value = false
   }
 
   function detachTrackListeners(): void {
@@ -513,7 +550,6 @@ export function useSpeechDictation(target: Ref<string>): {
     sourceNode = null
     silentGain?.disconnect()
     silentGain = null
-    resampler = null
     stream?.getTracks().forEach((track) => track.stop())
     stream = null
     if (audioContext) {
@@ -523,36 +559,35 @@ export function useSpeechDictation(target: Ref<string>): {
     }
   }
 
-  function closeSocket(): void {
-    const current = socket
-    socket = null
-    finishing = false
-    clearFinalTimer()
-
-    const cancel = cancelConnect
-    cancelConnect = null
-    if (current) {
-      current.onopen = null
-      current.onmessage = null
-      current.onerror = null
-      current.onclose = null
-    }
-    cancel?.()
+  function closeConnection(connection: WebSocket): void {
+    connection.onopen = null
+    connection.onmessage = null
+    connection.onerror = null
+    connection.onclose = null
     if (
-      current &&
-      (current.readyState === WebSocket.CONNECTING || current.readyState === WebSocket.OPEN)
+      connection.readyState === WebSocket.CONNECTING ||
+      connection.readyState === WebSocket.OPEN
     ) {
       try {
-        current.close()
+        connection.close()
       } catch {
         // 连接已经不可用，无需额外处理
       }
     }
   }
 
+  function closeSocket(): void {
+    const current = socket
+    socket = null
+    const cancel = cancelConnect
+    cancelConnect = null
+    cancel?.()
+    if (current) closeConnection(current)
+  }
+
   /**
    * 跟踪麦克风轨状态：设备拔出/权限撤销时 `ended`，暂时不可用时 `mute`。
-   * 这些情况都不会让 WebSocket 断开，必须单独发现并停止采集。
+   * 这些情况都不会让识别请求结束，必须单独发现并停止采集。
    */
   function watchTracks(media: MediaStream, token: number): void {
     detachTrackListeners()
@@ -593,79 +628,24 @@ export function useSpeechDictation(target: Ref<string>): {
     })
   }
 
-  /** 异常中止：放弃本轮识别并彻底释放麦克风与连接，已识别文字保留在输入框。 */
+  /** 异常中止：放弃本轮录音 / 识别并彻底释放麦克风与连接。 */
   function abortListening(notice: string): void {
     const wasActive = active
     sessionId += 1
     active = false
     isListening.value = false
     isTranscribing.value = false
-    clearDeepSeekTimers()
+    clearCaptureTimers()
     pcmChunks = []
-    uploadAbort?.abort()
-    uploadAbort = null
+    requestAbort?.abort()
+    requestAbort = null
     resetWaveform()
-    commitInterim()
     releaseAudio()
     closeSocket()
     if (wasActive && notice) message.warning(notice)
   }
 
-  function commitInterim(): void {
-    if (!interimText) return
-    finalText = appendText(finalText, interimText)
-    interimText = ''
-    render()
-  }
-
-  /** 连接在录音或等待最终结果时断开：停止采集、恢复按钮并提示，已识别文字保留。 */
-  function handleSocketClosed(): void {
-    const wasActive = active
-    if (wasActive) {
-      // 连接已经没了，作废本轮会话，避免残留的异步回调继续采集。
-      sessionId += 1
-      active = false
-      isListening.value = false
-      commitInterim()
-      releaseAudio()
-    }
-    if (finishing) {
-      commitInterim()
-      finishing = false
-    }
-    clearFinalTimer()
-    if (wasActive) message.warning('语音识别服务连接已断开，请稍后重试')
-  }
-
-  function handleServerMessage(event: MessageEvent): void {
-    if (typeof event.data !== 'string') return
-    let payload: ServerMessage
-    try {
-      payload = JSON.parse(event.data) as ServerMessage
-    } catch {
-      return
-    }
-    if (!payload || typeof payload !== 'object') return
-
-    const text = typeof payload.text === 'string' ? payload.text.trim() : ''
-    const isFinal =
-      payload.type === 'final' || payload.is_final === true || payload.final === true
-
-    if (isFinal) {
-      if (text) finalText = appendText(finalText, text)
-      interimText = ''
-      render()
-      if (finishing) closeSocket()
-      return
-    }
-
-    // partial 是当前这句话的完整临时文本，直接替换而不是追加。
-    if (typeof payload.text !== 'string' || !active) return
-    interimText = text
-    render()
-  }
-
-  function connectSocket(token: number): Promise<WebSocket> {
+  function connectSocket(): Promise<WebSocket> {
     return new Promise((resolve, reject) => {
       let current: WebSocket
       try {
@@ -681,100 +661,122 @@ export function useSpeechDictation(target: Ref<string>): {
       let settled = false
       let timer: number | undefined
 
-      const settle = (error?: Error) => {
-        if (settled) return
-        settled = true
+      const cleanup = () => {
         if (timer !== undefined) window.clearTimeout(timer)
         if (cancelConnect === cancel) cancelConnect = null
-
-        if (!error) {
-          resolve(current)
-          return
-        }
-
         current.onopen = null
-        current.onmessage = null
         current.onerror = null
         current.onclose = null
+      }
+
+      const fail = (error: Error) => {
+        if (settled) return
+        settled = true
+        cleanup()
         if (socket === current) socket = null
-        if (
-          current.readyState === WebSocket.CONNECTING ||
-          current.readyState === WebSocket.OPEN
-        ) {
-          try {
-            current.close()
-          } catch {
-            // 连接已经不可用，无需额外处理
-          }
-        }
+        closeConnection(current)
         reject(error)
       }
 
-      const cancel = () => settle(new Error('语音输入已取消'))
+      const cancel = () => fail(new Error('语音输入已取消'))
       cancelConnect = cancel
 
       timer = window.setTimeout(
-        () => settle(new Error('语音识别服务连接超时，请检查网络后重试')),
+        () => fail(new Error('语音识别服务连接超时，请检查网络后重试')),
         CONNECT_TIMEOUT,
       )
 
       current.onopen = () => {
-        if (!active || token !== sessionId) {
-          cancel()
-          return
-        }
-        current.onmessage = (event: MessageEvent) => {
-          if (socket === current) handleServerMessage(event)
-        }
-        settle()
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(current)
       }
-
-      current.onerror = () => {
-        settle(new Error('无法连接语音识别服务，请检查网络后重试'))
-      }
-
-      current.onclose = () => {
-        if (!settled) {
-          settle(new Error('语音识别服务连接失败，请稍后重试'))
-          return
-        }
-        if (socket !== current) return
-        socket = null
-        handleSocketClosed()
-      }
+      current.onerror = () => fail(new Error('无法连接语音识别服务，请检查网络后重试'))
+      current.onclose = () => fail(new Error('语音识别服务连接失败，请稍后重试'))
     })
   }
 
-  function sendPcm(samples: Float32Array): void {
-    const current = socket
-    if (!current || current.readyState !== WebSocket.OPEN || samples.length === 0) return
-    try {
-      current.send(samples.buffer)
-    } catch {
-      // 连接状态变化由 onclose 统一处理
-    }
+  /** 等待服务端返回本次整段音频的 final 文字。 */
+  function waitForFinal(connection: WebSocket): Promise<string> {
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer: number | undefined
+
+      const cleanup = () => {
+        if (timer !== undefined) window.clearTimeout(timer)
+        connection.onmessage = null
+        connection.onerror = null
+        connection.onclose = null
+      }
+
+      const finish = (error?: Error, text = '') => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (error) reject(error)
+        else resolve(text)
+      }
+
+      timer = window.setTimeout(
+        () => finish(new Error('语音识别超时，请稍后重试')),
+        FINAL_TIMEOUT,
+      )
+
+      connection.onmessage = (event: MessageEvent) => {
+        if (typeof event.data !== 'string') return
+        let payload: ServerMessage
+        try {
+          payload = JSON.parse(event.data) as ServerMessage
+        } catch {
+          return
+        }
+        if (!payload || typeof payload !== 'object') return
+        if (payload.type === 'error') {
+          finish(new Error(payload.message || '语音识别失败，请重试'))
+          return
+        }
+        if (
+          payload.type === 'final' ||
+          payload.is_final === true ||
+          payload.final === true
+        ) {
+          finish(undefined, typeof payload.text === 'string' ? payload.text : '')
+        }
+      }
+      connection.onerror = () => finish(new Error('语音识别连接出错，请重试'))
+      connection.onclose = () => finish(new Error('语音识别服务连接已断开，请稍后重试'))
+    })
   }
 
-  function requestFinal(): void {
-    const current = socket
-    if (!current || current.readyState !== WebSocket.OPEN) {
-      closeSocket()
-      return
-    }
-
-    finishing = true
+  /** sherpa-onnx：把整段 PCM 通过 WebSocket 发给服务端，等一次离线识别结果。 */
+  async function recognizeSherpa(samples: Float32Array, token: number): Promise<void> {
+    let connection: WebSocket | null = null
     try {
-      current.send(JSON.stringify({ type: 'end' }))
-    } catch {
-      closeSocket()
-      return
-    }
+      connection = await connectSocket()
+      if (token !== sessionId) return
 
-    clearFinalTimer()
-    finalTimer = window.setTimeout(() => {
-      finalTimer = undefined
-      closeSocket()
-    }, FINAL_TIMEOUT)
+      const chunkSize = Math.floor(ASR_SAMPLE_RATE * SHERPA_CHUNK_SECONDS)
+      for (let offset = 0; offset < samples.length; offset += chunkSize) {
+        if (token !== sessionId) return
+        const end = Math.min(offset + chunkSize, samples.length)
+        connection.send(samples.slice(offset, end).buffer)
+      }
+      connection.send(JSON.stringify({ type: 'end' }))
+
+      const text = await waitForFinal(connection)
+      if (token !== sessionId) return
+      await handleRecognizedText(text, token)
+    } catch (error) {
+      if (token !== sessionId) return
+      message.warning(error instanceof Error ? error.message : '语音识别失败，请重试')
+    } finally {
+      if (connection) {
+        if (socket === connection) socket = null
+        closeConnection(connection)
+      }
+      finishTranscription(token)
+    }
   }
 
   async function startAudio(token: number, context: AudioContext): Promise<void> {
@@ -836,22 +838,12 @@ export function useSpeechDictation(target: Ref<string>): {
       })
       workletNode = node
       captureSampleRate = context.sampleRate
-      if (activeMode === 'sherpa') {
-        resampler = new StreamingResampler(context.sampleRate, ASR_SAMPLE_RATE)
-      }
       node.port.onmessage = (event: MessageEvent) => {
         if (!active || token !== sessionId) return
         const chunk = event.data as Float32Array
-
-        if (activeMode === 'deepseek') {
-          // 非实时模式：先把 PCM 留在内存里，同时用这块音频驱动录音波形。
-          pcmChunks.push(chunk)
-          waveform.value = nextWaveform(chunk, waveform.value)
-          return
-        }
-
-        const pcm = resampler?.process(chunk)
-        if (pcm) sendPcm(pcm)
+        // 非实时识别：PCM 先留在内存，同时用这块音频驱动录音波形。
+        pcmChunks.push(chunk)
+        waveform.value = nextWaveform(chunk, waveform.value)
       }
 
       // 工作节点必须接出去才会被驱动；经 0 增益节点输出，避免麦克风回放。
@@ -878,10 +870,19 @@ export function useSpeechDictation(target: Ref<string>): {
       message.warning('请先在「高级设置 · 模拟面试」里填写 DeepSeek API Key')
       return
     }
+    if (asrSettings.value.postprocess?.enabled) {
+      const missing = missingProviderFields(getProviderSettings())
+      if (missing.length) {
+        message.warning(`文字后处理需要先在「高级设置 · OpenAI 设置」填齐：${missing.join('、')}`)
+        return
+      }
+    }
 
     // 页面可能刚从 bfcache 恢复，dispose 已移除监听，这里补回来。
     bindPageEvents()
-    cancelUpload()
+    requestAbort?.abort()
+    requestAbort = null
+    isTranscribing.value = false
     releaseAudio()
     closeSocket()
     resetWaveform()
@@ -897,24 +898,19 @@ export function useSpeechDictation(target: Ref<string>): {
     if (context.state === 'suspended') void context.resume().catch(() => undefined)
 
     activeMode = requestedMode
-    baseText = target.value
-    finalText = ''
-    interimText = ''
     active = true
     isListening.value = true
     const token = ++sessionId
 
     try {
-      if (activeMode === 'sherpa') await connectSocket(token)
-      if (!active || token !== sessionId) return
       await startAudio(token, context)
       if (!active || token !== sessionId) return
-      if (activeMode === 'deepseek') beginDeepSeekCapture()
+      beginCapture()
     } catch (error) {
       if (!active || token !== sessionId) return
       active = false
       isListening.value = false
-      clearDeepSeekTimers()
+      clearCaptureTimers()
       pcmChunks = []
       resetWaveform()
       releaseAudio()
@@ -925,18 +921,11 @@ export function useSpeechDictation(target: Ref<string>): {
 
   function stop(): void {
     if (!active) return
-    if (activeMode === 'deepseek') {
-      finishDeepSeek()
-      return
-    }
-    active = false
-    isListening.value = false
-    releaseAudio()
-    requestFinal()
+    finishCapture()
   }
 
   function cancel(): void {
-    if (!active && !finishing && !isTranscribing.value) return
+    if (!active && !isTranscribing.value) return
     abortListening('')
   }
 
@@ -945,16 +934,10 @@ export function useSpeechDictation(target: Ref<string>): {
     else void start()
   }
 
-  /** 页面进入后台就不再占用麦克风；回到前台由用户重新点击开始。 */
+  /** 页面进入后台就不再占用麦克风；已经录到的内容按正常流程识别。 */
   function handleVisibilityChange(): void {
     if (document.visibilityState !== 'hidden') return
-    // DeepSeek 录音切后台时直接结束并上传，避免把已经录好的话丢掉。
-    if (active && activeMode === 'deepseek') {
-      finishDeepSeek()
-      return
-    }
-    if (!active && !finishing) return
-    abortListening('页面已切到后台，语音输入已停止')
+    if (active) finishCapture()
   }
 
   /** 绑定页面级监听；重复调用不会重复注册。 */
@@ -973,10 +956,10 @@ export function useSpeechDictation(target: Ref<string>): {
     active = false
     isListening.value = false
     isTranscribing.value = false
-    clearDeepSeekTimers()
+    clearCaptureTimers()
     pcmChunks = []
-    uploadAbort?.abort()
-    uploadAbort = null
+    requestAbort?.abort()
+    requestAbort = null
     resetWaveform()
     releaseAudio()
     closeSocket()
@@ -997,7 +980,6 @@ export function useSpeechDictation(target: Ref<string>): {
     isSupported,
     isListening,
     isTranscribing,
-    mode,
     waveform,
     elapsed,
     maxSeconds,

@@ -23,12 +23,12 @@ from agents.utils.resume import normalize_refs
 Coord = list[int]
 Refs = Annotated[list[Coord], BeforeValidator(normalize_refs)]
 
-TechLevel = Literal["精通", "熟练", "掌握"]
+TechLevel = Literal["精通", "熟练", "了解"]
 AnchorKind = Literal["tech", "result", "architecture", "metric", "contribution"]
 UseMode = Literal["dialog", "checklist"]
-# 出题场景：项目面试、综合面试与排查面试；checklist 是生成之后选择的消费方式，
-# 不再是场景。这里保留该值只为兼容升级前保存在浏览器里的旧题包。
-Scene = Literal["project", "comprehensive", "scenario", "checklist"]
+# 出题场景：项目面试、综合面试与排查面试；custom 是用户自拟问题的自由问答，
+# checklist 是生成之后选择的消费方式，不再是场景。后两者保留只为兼容旧数据。
+Scene = Literal["project", "comprehensive", "scenario", "custom", "checklist"]
 PackScene = Literal["project", "comprehensive", "scenario"]
 # 追问强度：normal 正常交流，deep 追问更直接、更关注依据与个人贡献。
 FollowDepth = Literal["normal", "deep"]
@@ -61,6 +61,7 @@ Action = Literal[
     "teach",
     "teach_message",
     "return",
+    "new_question",
     "end",
 ]
 
